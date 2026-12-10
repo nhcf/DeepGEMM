@@ -28,7 +28,11 @@ public:
         const bool routed = problem.routed_out != nullptr;
 
         std::shared_ptr<deep_jit::CUDA::Kernel> kernel;
-        if (config.kind == SM80Int8KernelKind::ShortKNarrow) {
+        if (config.kind == SM80Int8KernelKind::ShortK) {
+            DG_HOST_ASSERT(!routed);
+            kernel = compile("sm80_m_grouped_int8_short_k_gemm",
+                             std::format("sm80_m_grouped_int8_short_k_gemm_impl<{}, {}>", block_m, block_n));
+        } else if (config.kind == SM80Int8KernelKind::ShortKNarrow) {
             kernel = compile("sm80_m_grouped_int8_short_k_narrow_gemm",
                              std::format("sm80_m_grouped_int8_short_k_narrow_gemm_impl<{}, {}, {}, {}, {}>",
                                          block_m, block_n, config.stages, config.inline_plan, routed));

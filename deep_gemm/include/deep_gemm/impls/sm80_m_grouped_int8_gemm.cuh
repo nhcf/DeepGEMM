@@ -134,6 +134,102 @@ sm80_m_grouped_int8_short_k_narrow_gemm_impl(Problem p) {
 #endif
 }
 
+template <int BLOCK_M, int BLOCK_N>
+CUTLASS_GLOBAL __launch_bounds__(256) void
+sm80_m_grouped_int8_short_k_gemm_impl(Problem p) {
+#if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
+    constexpr int BLOCK_K = 64;
+    constexpr int kNumStages = 3;
+    constexpr int kNumWarps = 8;
+    constexpr int kNumThreads = kNumWarps * 32;
+    constexpr int kWarpM = BLOCK_M / 2;
+    constexpr int kWarpN = BLOCK_N / 4;
+    constexpr int kStageSize = (BLOCK_M + BLOCK_N) * BLOCK_K;
+    __shared__ alignas(16) int8_t tiles[kNumStages][kStageSize];
+    auto smem_tiles = utils::PatternVisitor([&](const uint32_t& i) { return tiles[i]; });
+
+    const int tile = static_cast<int>(blockIdx.x);
+    int begin, end;
+    const int expert = sched::sm80::get_compact_expert<BLOCK_M>(p, tile, begin, end);
+    if (expert < 0)
+        return;
+
+    const int first_col = static_cast<int>(blockIdx.y) * BLOCK_N;
+    const int k_tiles = p.k / BLOCK_K;
+    // NOTES: With short K every stage fits in SMEM; issue all copies before a single barrier.
+    #pragma unroll
+    for (int q = 0; q < kNumStages; ++ q)
+        if (q < k_tiles)
+            copy_stage<BLOCK_M, BLOCK_N, BLOCK_K, kNumThreads>(
+                smem_tiles[q], p, expert, begin, end, first_col, q * BLOCK_K);
+    cute::cp_async_wait<0>();
+    __syncthreads();
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int warp_m = (warp >> 2) * kWarpM;
+    const int warp_n = (warp & 3) * kWarpN;
+    int acc[kWarpM / 16][kWarpN / 8][4] = {};
+    #pragma unroll
+    for (int q = 0; q < kNumStages; ++ q) {
+        if (q >= k_tiles)
+            break;
+        #pragma unroll
+        for (int k = 0; k < BLOCK_K; k += 32) {
+            uint32_t a[kWarpM / 16][4], b[kWarpN / 8][2];
+            #pragma unroll
+            for (int m = 0; m < kWarpM / 16; ++ m)
+                mma::sm80::load_a_fragment<BLOCK_K>(a[m], smem_tiles[q], BLOCK_N + warp_m + m * 16, k);
+            #pragma unroll
+            for (int n = 0; n < kWarpN / 8; ++ n)
+                mma::sm80::load_b_fragment<BLOCK_K>(b[n], smem_tiles[q], warp_n + n * 8, k);
+            #pragma unroll
+            for (int m = 0; m < kWarpM / 16; ++ m)
+                #pragma unroll
+                for (int n = 0; n < kWarpN / 8; ++ n)
+                    mma::sm80::INT8MMA::fma(acc[m][n], a[m], b[n]);
+        }
+    }
+    __syncthreads();
+    auto* out_stage = reinterpret_cast<uint32_t (*)[BLOCK_N / 2]>(tiles);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    #pragma unroll
+    for (int n = 0; n < kWarpN / 8; ++ n) {
+        const int col = first_col + warp_n + 8 * n + (lane & 3) * 2;
+        if (col >= p.n)
+            continue;
+        const float2 bs = *reinterpret_cast<const float2*>(p.bs + int64_t(expert) * p.n + col);
+        #pragma unroll
+        for (int m = 0; m < kWarpM / 16; ++ m) {
+            #pragma unroll
+            for (int half = 0; half < 2; ++ half) {
+                const int row = begin + warp_m + 16 * m + (lane >> 2) + half * 8;
+                if (row >= end)
+                    continue;
+                const float scale = p.as[row];
+                const float left = __fmul_rn(__fmul_rn(__int2float_rn(acc[m][n][half * 2]), scale), bs.x);
+                const float right = __fmul_rn(__fmul_rn(__int2float_rn(acc[m][n][half * 2 + 1]), scale), bs.y);
+                __nv_bfloat162 pair = __floats2bfloat162_rn(left, right);
+                const int local_row = row - begin;
+                const int local_col = (col - first_col) / 2;
+                out_stage[local_row][local_col ^ ((local_row & 7) * 4)] =
+                    *reinterpret_cast<uint32_t*>(&pair);
+            }
+        }
+    }
+    __syncthreads();
+    constexpr int kRowVec = BLOCK_N / 8;
+    for (int i = static_cast<int>(threadIdx.x); i < BLOCK_M * kRowVec; i += kNumThreads) {
+        const int r = i / kRowVec, c = i % kRowVec * 8;
+        if (begin + r < end and first_col + c < p.n) {
+            const int slot = (c / 2) ^ ((r & 7) * 4);
+            const int4 value = *reinterpret_cast<const int4*>(&out_stage[r][slot]);
+            auto* dst = reinterpret_cast<int4*>(p.out + int64_t(begin + r) * p.n + first_col + c);
+            *dst = value;
+        }
+    }
+#endif
+}
+
 
 template <int kNumRowGroups, int kNumWarps, int BLOCK_K>
 CUTLASS_DEVICE void

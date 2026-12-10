@@ -10,6 +10,7 @@ namespace deep_gemm {
 
 enum class SM80Int8KernelKind : int {
     Grouped = 0,
+    ShortK = 1,
     ShortKNarrow = 2,
 };
 
@@ -23,15 +24,15 @@ struct SM80Int8Config {
     bool inline_plan = false;
 
     int block_m() const {
-        return row_groups * 8;
+        return kind == SM80Int8KernelKind::ShortK ? 64 : row_groups * 8;
     }
 
     int block_n() const {
-        return warps * 16;
+        return kind == SM80Int8KernelKind::ShortK ? 128 : warps * 16;
     }
 
     int num_threads() const {
-        return warps * 32;
+        return kind == SM80Int8KernelKind::ShortK ? 256 : warps * 32;
     }
 };
 
@@ -53,6 +54,13 @@ static SM80Int8Config get_sm80_int8_config(const GemmDesc& desc, const sm80::Lay
     const int block_k = staged ? (row_groups < 8 && desc.k >= 1024 ? 128 : 64) : 0;
     const bool inline_plan = compact && row_groups == 1 && staged &&
                              desc.m <= 256 && desc.num_groups <= 256;
+    const bool short_k = compact && row_groups >= 2 && vector_aligned &&
+                         desc.k <= 192 && desc.k % 64 == 0 && desc.n % 8 == 0 &&
+                         (reinterpret_cast<uintptr_t>(problem.bs) & 7) == 0 &&
+                         (reinterpret_cast<uintptr_t>(problem.out) & 15) == 0 &&
+                         problem.routed_out == nullptr;
+    if (short_k)
+        return {SM80Int8KernelKind::ShortK, 8, 8, 64, 3, aligned, false};
     return {SM80Int8KernelKind::Grouped, row_groups, warps, block_k, 0, aligned, inline_plan};
 }
 
