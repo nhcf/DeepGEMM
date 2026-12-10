@@ -26,10 +26,19 @@ public:
             .block_dim = dim3(config.num_threads(), 1, 1),
         };
         const bool routed = problem.routed_out != nullptr;
-        const auto kernel = compile("sm80_m_grouped_int8_gemm",
-                                    std::format("sm80_m_grouped_int8_gemm_impl<static_cast<Layout>({}), {}, {}, {}, {}, {}, {}>",
-                                                static_cast<int>(layout), config.row_groups, config.warps,
-                                                config.aligned, config.block_k, config.inline_plan, routed));
+
+        std::shared_ptr<deep_jit::CUDA::Kernel> kernel;
+        if (config.kind == SM80Int8KernelKind::ShortKNarrow) {
+            kernel = compile("sm80_m_grouped_int8_short_k_narrow_gemm",
+                             std::format("sm80_m_grouped_int8_short_k_narrow_gemm_impl<{}, {}, {}, {}, {}>",
+                                         block_m, block_n, config.stages, config.inline_plan, routed));
+        } else {
+            kernel = compile("sm80_m_grouped_int8_gemm",
+                             std::format("sm80_m_grouped_int8_gemm_impl<static_cast<Layout>({}), {}, {}, {}, {}, {}, {}>",
+                                         static_cast<int>(layout), config.row_groups, config.warps,
+                                         config.aligned, config.block_k, config.inline_plan, routed));
+        }
+
         torch::Tensor workspace;
         if (compact && !config.inline_plan) {
             const auto plan = compile("sm80_m_grouped_int8_build_plan",

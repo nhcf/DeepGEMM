@@ -54,6 +54,87 @@ copy_stage(int8_t* stage, const Problem& p, const int expert,
     cute::cp_async_fence();
 }
 
+template <int BLOCK_M, int BLOCK_N, int kNumStages, bool kWithInlinePlan, bool kIsRouted>
+CUTLASS_GLOBAL __launch_bounds__((BLOCK_N / 16) * 32) void
+sm80_m_grouped_int8_short_k_narrow_gemm_impl(Problem p) {
+#if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
+    DG_STATIC_ASSERT(BLOCK_M == 8 or BLOCK_M == 16, "short_k_narrow_gemm supports BLOCK_M 8 or 16");
+    DG_STATIC_ASSERT(BLOCK_N == 64 or BLOCK_N == 128, "short_k_narrow_gemm supports BLOCK_N 64 or 128");
+    DG_STATIC_ASSERT(kNumStages >= 1 and kNumStages <= 4, "short_k_narrow_gemm supports 1..4 stages");
+    constexpr int BLOCK_K = 64;
+    constexpr int kNumWarps = BLOCK_N / 16;
+    constexpr int kNumThreads = kNumWarps * 32;
+    constexpr int kStageSize = (BLOCK_M + BLOCK_N) * BLOCK_K;
+    DG_STATIC_ASSERT(kNumStages * kStageSize <= 48 * 1024, "Static shared memory must fit in 48 KiB");
+    __shared__ alignas(16) int8_t tiles[kNumStages][kStageSize];
+    auto smem_tiles = utils::PatternVisitor([&](const uint32_t& i) { return tiles[i]; });
+
+    const int tile = static_cast<int>(blockIdx.x);
+    int begin, end;
+    const int expert = kWithInlinePlan
+        ? sched::sm80::get_inline_compact_expert<kNumThreads, BLOCK_M>(p, tile, begin, end)
+        : sched::sm80::get_compact_expert<BLOCK_M>(p, tile, begin, end);
+    if (expert < 0)
+        return;
+
+    const int first_col = static_cast<int>(blockIdx.y) * BLOCK_N;
+    const int k_tiles = ceil_div(p.k, BLOCK_K);
+    #pragma unroll
+    for (int q = 0; q < kNumStages; ++ q) {
+        if (q < k_tiles) {
+            copy_stage<BLOCK_M, BLOCK_N, BLOCK_K, kNumThreads>(
+                smem_tiles[q], p, expert, begin, end, first_col, q * BLOCK_K);
+        }
+    }
+    cute::cp_async_wait<0>();
+    __syncthreads();
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    int acc[BLOCK_M / 8][4] = {};
+    #pragma unroll
+    for (int q = 0; q < kNumStages; ++ q) {
+        if (q >= k_tiles)
+            break;
+        #pragma unroll
+        for (int k = 0; k < BLOCK_K; k += 32) {
+            uint32_t a[4];
+            mma::sm80::load_a_fragment<BLOCK_K>(a, smem_tiles[q], warp * 16, k);
+            #pragma unroll
+            for (int group = 0; group < BLOCK_M / 8; ++ group) {
+                uint32_t b[2];
+                mma::sm80::load_b_fragment<BLOCK_K>(b, smem_tiles[q], BLOCK_N + group * 8, k);
+                mma::sm80::INT8MMA::fma(acc[group], a, b);
+            }
+        }
+    }
+    const int out_col = first_col + warp * 16 + (lane >> 2);
+    #pragma unroll
+    for (int group = 0; group < BLOCK_M / 8; ++ group) {
+        #pragma unroll
+        for (int elt = 0; elt < 4; ++ elt) {
+            const int row = begin + 8 * group + (lane & 3) * 2 + (elt & 1);
+            const int col = out_col + ((elt & 2) << 2);
+            if (row < end and col < p.n) {
+                const float scaled = __fmul_rn(__int2float_rn(acc[group][elt]), p.as[row]);
+                const float result = __fmul_rn(scaled, p.bs[int64_t(expert) * p.n + col]);
+                const auto rounded = __float2bfloat16_rn(result);
+                if constexpr (kIsRouted) {
+                    const int route = p.route_slots[row];
+                    if (unsigned(route) < unsigned(p.m)) {
+                        p.routed_out[int64_t(route) * p.n + col] =
+                            __fmul_rn(__bfloat162float(rounded), p.route_weights[route]);
+                    }
+                } else {
+                    p.out[int64_t(row) * p.n + col] = rounded;
+                }
+            }
+        }
+    }
+#endif
+}
+
+
 template <int kNumRowGroups, int kNumWarps, int BLOCK_K>
 CUTLASS_DEVICE void
 sm80_staged_int8_mma(const Problem& p, const int expert, const int begin, const int end, int (&acc)[kNumRowGroups][4]) {
