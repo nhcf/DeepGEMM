@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <pybind11/stl.h>
 
@@ -11,16 +10,47 @@ namespace deep_gemm::gemm {
 
 using Int8WithScale = std::pair<torch::Tensor, torch::Tensor>;
 
+static SM80Int8Config parse_sm80_config_dict(const pybind11::dict& d) {
+    SM80Int8Config cfg;
+    if (d.contains("kind")) {
+        const auto kind_obj = d["kind"];
+        if (pybind11::isinstance<pybind11::int_>(kind_obj)) {
+            cfg.kind = static_cast<SM80Int8KernelKind>(kind_obj.cast<int>());
+        } else {
+            const auto ks = kind_obj.cast<std::string>();
+            if (ks == "grouped") cfg.kind = SM80Int8KernelKind::Grouped;
+            else if (ks == "short_k") cfg.kind = SM80Int8KernelKind::ShortK;
+            else if (ks == "short_k_narrow") cfg.kind = SM80Int8KernelKind::ShortKNarrow;
+            else DG_HOST_ASSERT(false && "Unknown SM80 INT8 kernel kind");
+        }
+    }
+    if (d.contains("row_groups")) cfg.row_groups = d["row_groups"].cast<int>();
+    if (d.contains("warps")) cfg.warps = d["warps"].cast<int>();
+    if (d.contains("block_k")) cfg.block_k = d["block_k"].cast<int>();
+    if (d.contains("stages")) cfg.stages = d["stages"].cast<int>();
+    if (d.contains("inline_plan")) cfg.inline_plan = d["inline_plan"].cast<bool>();
+    return cfg;
+}
+
+static std::optional<SM80Int8Config> parse_optional_sm80_config(const pybind11::object& configs) {
+    if (configs.is_none())
+        return std::nullopt;
+    DG_HOST_ASSERT(pybind11::isinstance<pybind11::dict>(configs) && "SM80 INT8 configs must be None or a dict");
+    return parse_sm80_config_dict(configs.cast<pybind11::dict>());
+}
+
 static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale& rhs,
                                  const torch::Tensor& out, const torch::Tensor& metadata,
                                  const sm80::Layout layout, const int expected_m,
                                  const std::optional<torch::Tensor>& m_indices,
+                                 const pybind11::object& configs,
                                  const std::optional<torch::Tensor>& route_slots = std::nullopt,
                                  const std::optional<torch::Tensor>& route_weights = std::nullopt) {
     const auto& [a, sa] = lhs;
     const auto& [b, sb] = rhs;
     const bool masked = layout == sm80::Masked;
     const bool counts = layout == sm80::Compact || masked;
+    const auto override_cfg = parse_optional_sm80_config(configs);
     DG_HOST_ASSERT(a.is_cuda() && expected_m >= 0);
     DG_HOST_ASSERT(a.dim() == (masked ? 3 : 2) && b.dim() == 3);
     const auto experts = b.size(0), n = b.size(1), k = b.size(2);
@@ -88,58 +118,99 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
         .route_slots = routed ? route_slots->data_ptr<int>() : nullptr,
         .route_weights = routed ? route_weights->data_ptr<float>() : nullptr,
     };
-    SM80MGroupedInt8GemmRuntime::compile_and_launch(desc, layout, problem, a.device());
+    SM80MGroupedInt8GemmRuntime::compile_and_launch(desc, layout, problem, a.device(), override_cfg);
 }
 
 static void m_grouped_gemm_int8_int8_bf16_nt_nopad(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
     const torch::Tensor& out, const std::optional<torch::Tensor>& m_indices,
-    const std::optional<torch::Tensor>& m_rows) {
+    const std::optional<torch::Tensor>& m_rows,
+    const pybind11::object& configs) {
     if (m_rows.has_value()) {
-        run_sm80_grouped_int8(lhs, rhs, out, *m_rows, sm80::Compact, 0, m_indices);
+        run_sm80_grouped_int8(lhs, rhs, out, *m_rows, sm80::Compact, 0, m_indices, configs);
     } else {
         DG_HOST_ASSERT(m_indices.has_value() && "a row label is required when m_rows is absent");
-        run_sm80_grouped_int8(lhs, rhs, out, *m_indices, sm80::Labeled, 0, std::nullopt);
+        run_sm80_grouped_int8(lhs, rhs, out, *m_indices, sm80::Labeled, 0, std::nullopt, configs);
     }
 }
 
 static void m_grouped_gemm_int8_int8_bf16_nt_contiguous(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
-    const torch::Tensor& out, const torch::Tensor& m_indices) {
-    run_sm80_grouped_int8(lhs, rhs, out, m_indices, sm80::Contiguous, 0, std::nullopt);
+    const torch::Tensor& out, const torch::Tensor& m_indices,
+    const pybind11::object& configs) {
+    run_sm80_grouped_int8(lhs, rhs, out, m_indices, sm80::Contiguous, 0, std::nullopt, configs);
 }
 
 static void m_grouped_gemm_int8_int8_bf16_nt_masked(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
-    const torch::Tensor& out, const torch::Tensor& masked_m, const int expected_m) {
-    run_sm80_grouped_int8(lhs, rhs, out, masked_m, sm80::Masked, expected_m, std::nullopt);
+    const torch::Tensor& out, const torch::Tensor& masked_m,
+    const int expected_m, const pybind11::object& configs) {
+    run_sm80_grouped_int8(lhs, rhs, out, masked_m, sm80::Masked, expected_m, std::nullopt, configs);
 }
 
 static void m_grouped_gemm_int8_int8_bf16_nt_routed(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
     const torch::Tensor& output, const torch::Tensor& counts,
-    const torch::Tensor& route_slots, const torch::Tensor& route_weights) {
+    const torch::Tensor& route_slots, const torch::Tensor& route_weights,
+    const pybind11::object& configs) {
     run_sm80_grouped_int8(lhs, rhs, output, counts, sm80::Compact, 0, std::nullopt,
-                         route_slots, route_weights);
+                         configs, route_slots, route_weights);
+}
+
+static void set_sm80_int8_lut_entry_py(const int layout, const int num_groups, const int n, const int k,
+                                       const int m_max, const pybind11::dict& config) {
+    set_sm80_int8_lut_entry(layout, num_groups, n, k, m_max, parse_sm80_config_dict(config));
+}
+
+static pybind11::list get_sm80_int8_lut_entries_py() {
+    pybind11::list out;
+    for (const auto& [key, entries] : get_sm80_int8_lut_entries()) {
+        pybind11::list py_entries;
+        for (const auto& e : entries) {
+            pybind11::dict d;
+            d["m_max"] = e.m_max;
+            d["kind"] = static_cast<int>(e.config.kind);
+            d["row_groups"] = e.config.row_groups;
+            d["warps"] = e.config.warps;
+            d["block_k"] = e.config.block_k;
+            d["stages"] = e.config.stages;
+            d["inline_plan"] = e.config.inline_plan;
+            py_entries.append(d);
+        }
+        pybind11::dict item;
+        item["layout"] = key.layout;
+        item["num_groups"] = key.num_groups;
+        item["n"] = key.n;
+        item["k"] = key.k;
+        item["entries"] = py_entries;
+        out.append(item);
+    }
+    return out;
 }
 
 static void register_sm80_grouped_int8_apis(pybind11::module_& m) {
     namespace py = pybind11;
     m.def("m_grouped_gemm_int8_int8_bf16_nt_routed", &m_grouped_gemm_int8_int8_bf16_nt_routed,
           py::arg("lhs"), py::arg("rhs"), py::arg("output"), py::arg("counts"),
-          py::arg("route_slots"), py::arg("route_weights"));
+          py::arg("route_slots"), py::arg("route_weights"), py::arg("configs") = py::none());
     m.def("m_grouped_gemm_int8_int8_bf16_nt_nopad", &m_grouped_gemm_int8_int8_bf16_nt_nopad,
           py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_indices"),
-          py::arg("m_rows") = std::nullopt);
+          py::arg("m_rows") = std::nullopt, py::arg("configs") = py::none());
     m.def("m_grouped_gemm_int8_int8_bf16_nt_contiguous", &m_grouped_gemm_int8_int8_bf16_nt_contiguous,
-          py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_indices"));
+          py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_indices"),
+          py::arg("configs") = py::none());
     m.def("m_grouped_gemm_int8_int8_bf16_nt_masked", &m_grouped_gemm_int8_int8_bf16_nt_masked,
           py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("masked_m"),
-          py::arg("expected_m"));
+          py::arg("expected_m"), py::arg("configs") = py::none());
+    m.def("set_sm80_int8_lut_entry", &set_sm80_int8_lut_entry_py,
+          py::arg("layout"), py::arg("num_groups"), py::arg("n"), py::arg("k"),
+          py::arg("m_max"), py::arg("config"));
+    m.def("clear_sm80_int8_lut", &clear_sm80_int8_lut);
+    m.def("get_sm80_int8_lut_entries", &get_sm80_int8_lut_entries_py);
 }
 
 }  // namespace deep_gemm::gemm

@@ -72,6 +72,9 @@ from ._C import (
     m_grouped_gemm_int8_int8_bf16_nt_routed,
     m_grouped_gemm_int8_int8_bf16_nt_contiguous,
     m_grouped_gemm_int8_int8_bf16_nt_masked,
+    set_sm80_int8_lut_entry,
+    clear_sm80_int8_lut,
+    get_sm80_int8_lut_entries,
     # MegaGate kernels
     bf16_mega_gate,
     # Einsum kernels

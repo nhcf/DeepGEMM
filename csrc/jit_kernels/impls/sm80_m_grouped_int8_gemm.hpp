@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <optional>
 #include <torch/python.h>
 
 #include "../../runtime/jit.hpp"
@@ -12,8 +13,9 @@ namespace deep_gemm {
 class SM80MGroupedInt8GemmRuntime final {
 public:
     static void compile_and_launch(const GemmDesc& desc, const sm80::Layout layout,
-                                   sm80::Problem problem, const torch::Device& device) {
-        const auto config = get_sm80_int8_config(desc, layout, problem);
+                                   sm80::Problem problem, const torch::Device& device,
+                                   const std::optional<SM80Int8Config>& override_cfg = std::nullopt) {
+        const auto config = get_sm80_int8_config(desc, layout, problem, override_cfg);
         const bool compact = layout == sm80::Compact;
         const bool masked = layout == sm80::Masked;
         const int active = std::min(desc.m, desc.num_groups);
