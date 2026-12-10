@@ -18,6 +18,7 @@ struct SM80Int8Config {
     int warps = 4;
     int block_k = 0;
     bool aligned = false;
+    bool inline_plan = false;
 
     int block_m() const {
         return row_groups * 8;
@@ -40,7 +41,7 @@ static SM80Int8Config get_sm80_int8_config(const GemmDesc& desc, const sm80::Lay
     const bool compact = layout == sm80::Compact;
     const bool masked = layout == sm80::Masked;
     if (!compact && !masked)
-        return {SM80Int8KernelKind::Grouped, 1, 4, 0, aligned};
+        return {SM80Int8KernelKind::Grouped, 1, 4, 0, aligned, false};
 
     const int rows = masked ? desc.expected_m : 1 + (desc.m - 1) / desc.num_groups;
     const int row_groups = compact && rows >= 96 ? 8 :
@@ -48,7 +49,9 @@ static SM80Int8Config get_sm80_int8_config(const GemmDesc& desc, const sm80::Lay
     const int warps = row_groups == 8 ? 8 : compact && row_groups == 1 && desc.k >= 1024 ? 2 : 4;
     const bool staged = vector_aligned && desc.k >= 128;
     const int block_k = staged ? (row_groups < 8 && desc.k >= 1024 ? 128 : 64) : 0;
-    return {SM80Int8KernelKind::Grouped, row_groups, warps, block_k, aligned};
+    const bool inline_plan = compact && row_groups == 1 && staged &&
+                             desc.m <= 256 && desc.num_groups <= 256;
+    return {SM80Int8KernelKind::Grouped, row_groups, warps, block_k, aligned, inline_plan};
 }
 
 }  // namespace deep_gemm

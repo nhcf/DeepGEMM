@@ -29,6 +29,49 @@ get_compact_expert(const deep_gemm::sm80::Problem& p, const int tile, int& begin
     return expert;
 }
 
+template <int kNumThreads, int BLOCK_M>
+CUTLASS_DEVICE int
+get_inline_compact_expert(const deep_gemm::sm80::Problem& p, const int tile, int& begin, int& end) {
+    constexpr int kMaxExperts = 256;
+    constexpr int kItems = kMaxExperts / kNumThreads;
+    using Scan = cub::BlockScan<int, kNumThreads, cub::BLOCK_SCAN_WARP_SCANS>;
+    __shared__ typename Scan::TempStorage scratch;
+    __shared__ int match[3];
+    if (threadIdx.x == 0)
+        match[0] = -1;
+
+    int counts[kItems], rows[kItems], starts[kItems], stops[kItems], tile_counts[kItems], tile_ends[kItems];
+    #pragma unroll
+    for (int i = 0; i < kItems; ++ i) {
+        const int expert = static_cast<int>(threadIdx.x) * kItems + i;
+        counts[i] = expert < p.experts ? min(p.m, max(0, p.metadata[expert])) : 0;
+    }
+    Scan(scratch).InclusiveSum(counts, rows);
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < kItems; ++ i) {
+        starts[i] = min(rows[i] - counts[i], p.m);
+        stops[i] = min(rows[i], p.m);
+        tile_counts[i] = deep_gemm::sm80::ceil_div(stops[i] - starts[i], BLOCK_M);
+    }
+    Scan(scratch).InclusiveSum(tile_counts, tile_ends);
+    #pragma unroll
+    for (int i = 0; i < kItems; ++ i) {
+        const int first = tile_ends[i] - tile_counts[i];
+        if (tile >= first and tile < tile_ends[i]) {
+            match[0] = static_cast<int>(threadIdx.x) * kItems + i;
+            match[1] = starts[i] + (tile - first) * BLOCK_M;
+            match[2] = stops[i];
+        }
+    }
+    __syncthreads();
+    if (match[0] >= 0) {
+        begin = match[1];
+        end = match[2];
+    }
+    return match[0];
+}
+
 }  // namespace deep_gemm::sched::sm80
 
 namespace deep_gemm::sm80 {

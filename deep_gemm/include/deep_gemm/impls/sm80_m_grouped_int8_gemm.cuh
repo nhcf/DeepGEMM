@@ -135,7 +135,7 @@ sm80_staged_int8_mma(const Problem& p, const int expert, const int begin, const 
 }
 
 template <Layout kLayout, int kNumRowGroups, int kNumWarps, bool kIsAligned,
-          int BLOCK_K = 0, bool kIsRouted = false>
+          int BLOCK_K = 0, bool kWithInlinePlan = false, bool kIsRouted = false>
 CUTLASS_GLOBAL __launch_bounds__(kNumWarps * 32) void
 sm80_m_grouped_int8_gemm_impl(Problem p) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
@@ -143,7 +143,11 @@ sm80_m_grouped_int8_gemm_impl(Problem p) {
     constexpr int BLOCK_N = kNumWarps * 16;
     const int tile = static_cast<int>(blockIdx.x);
     int expert, begin, end;
-    if constexpr (kLayout == Compact) {
+    if constexpr (kWithInlinePlan) {
+        expert = sched::sm80::get_inline_compact_expert<kNumWarps * 32, BLOCK_M>(p, tile, begin, end);
+        if (expert < 0)
+            return;
+    } else if constexpr (kLayout == Compact) {
         expert = sched::sm80::get_compact_expert<BLOCK_M>(p, tile, begin, end);
         if (expert < 0)
             return;

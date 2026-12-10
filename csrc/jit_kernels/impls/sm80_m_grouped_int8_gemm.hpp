@@ -27,11 +27,11 @@ public:
         };
         const bool routed = problem.routed_out != nullptr;
         const auto kernel = compile("sm80_m_grouped_int8_gemm",
-                                    std::format("sm80_m_grouped_int8_gemm_impl<static_cast<Layout>({}), {}, {}, {}, {}, {}>",
+                                    std::format("sm80_m_grouped_int8_gemm_impl<static_cast<Layout>({}), {}, {}, {}, {}, {}, {}>",
                                                 static_cast<int>(layout), config.row_groups, config.warps,
-                                                config.aligned, config.block_k, routed));
+                                                config.aligned, config.block_k, config.inline_plan, routed));
         torch::Tensor workspace;
-        if (compact) {
+        if (compact && !config.inline_plan) {
             const auto plan = compile("sm80_m_grouped_int8_build_plan",
                                       std::format("sm80_m_grouped_int8_build_plan_impl<{}>", block_m));
             workspace = torch::empty({3, desc.num_groups}, torch::TensorOptions().dtype(torch::kInt32).device(device));
