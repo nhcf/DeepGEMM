@@ -64,6 +64,7 @@ from ._C import (
     k_grouped_bf16_gemm_tn_contiguous,
     # SM80 INT8 activation quantization
     per_token_quant_int8,
+    silu_and_mul_quant_int8,
     # SM80 grouped INT8 GEMMs & LUT
     compact_moe_route,
     build_moe_route,

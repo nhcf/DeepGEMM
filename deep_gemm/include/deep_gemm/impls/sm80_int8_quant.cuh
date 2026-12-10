@@ -105,4 +105,50 @@ sm80_per_token_quant_int8_impl(const uint4* __restrict__ input, uint2* __restric
 #endif
 }
 
+template <int kNumWarps, bool kWithValidRows>
+CUTLASS_GLOBAL __launch_bounds__(kNumWarps * 32, 1) void
+sm80_silu_and_mul_quant_int8_impl(const uint4* __restrict__ input, uint2* __restrict__ output,
+                                  float* __restrict__ scales, const int* __restrict__ valid_rows,
+                                  const int rows, const int columns) {
+#if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
+    const int row = static_cast<int>(blockIdx.x) * kNumWarps + (static_cast<int>(threadIdx.x) >> 5);
+    if (row >= rows or (kWithValidRows and row >= *valid_rows))
+        return;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int vectors = columns / kQuantVectorSize;
+    float activated[kQuantVectorSize];
+    float maximum = 0;
+    if (lane < vectors) {
+        const uint4 gate = input[int64_t(row) * 2 * vectors + lane];
+        const uint4 up = input[int64_t(row) * 2 * vectors + vectors + lane];
+        const unsigned int gates[] = {gate.x, gate.y, gate.z, gate.w};
+        const unsigned int ups[] = {up.x, up.y, up.z, up.w};
+        #pragma unroll
+        for (int i = 0; i < kQuantVectorSize; ++ i) {
+            const float g = load_bf16(gates[i / 2], i % 2);
+            const float u = load_bf16(ups[i / 2], i % 2);
+            const float silu = __fdividef(g, 1.0f + __expf(-g));
+            // NOTES: Match the BF16 boundary in separate SiLU-and-mul followed by quantization.
+            activated[i] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu, u)));
+            maximum = fmaxf(maximum, fabsf(activated[i]));
+        }
+    }
+    const float amax = quant_amax(warp_absmax(maximum));
+    const float inverse_scale = __fdividef(127.0f, amax);
+    if (lane < vectors) {
+        const unsigned int lo = ptx::pack_s8x4(quant_value(activated[0], inverse_scale),
+                                               quant_value(activated[1], inverse_scale),
+                                               quant_value(activated[2], inverse_scale),
+                                               quant_value(activated[3], inverse_scale));
+        const unsigned int hi = ptx::pack_s8x4(quant_value(activated[4], inverse_scale),
+                                               quant_value(activated[5], inverse_scale),
+                                               quant_value(activated[6], inverse_scale),
+                                               quant_value(activated[7], inverse_scale));
+        output[int64_t(row) * vectors + lane] = make_uint2(lo, hi);
+    }
+    if (lane == 0)
+        scales[row] = amax * (1.0f / 127.0f);
+#endif
+}
+
 }  // namespace deep_gemm::sm80

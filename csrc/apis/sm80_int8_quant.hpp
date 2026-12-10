@@ -50,10 +50,33 @@ static void per_token_quant_int8(const torch::Tensor& input, const torch::Tensor
                                      scatter, int(rows), int(columns), int(output.size(0)), top_k);
 }
 
+static void silu_and_mul_quant_int8(const torch::Tensor& input, const torch::Tensor& output,
+                                    const torch::Tensor& scales,
+                                    const std::optional<torch::Tensor>& valid_rows) {
+    check_int8_quant_buffers(input, output, scales);
+    const auto rows = input.size(0), columns = output.size(1);
+    DG_HOST_ASSERT(columns > 0 && columns <= 256 && columns % 8 == 0);
+    DG_HOST_ASSERT(input.size(1) == 2 * columns && output.size(0) == rows);
+    const int* valid = nullptr;
+    if (valid_rows) {
+        const auto& count = *valid_rows;
+        DG_HOST_ASSERT(count.device() == input.device() && count.scalar_type() == torch::kInt32);
+        DG_HOST_ASSERT(count.numel() == 1 && count.is_contiguous());
+        valid = count.data_ptr<int>();
+    }
+    if (rows == 0)
+        return;
+    const c10::cuda::CUDAGuard guard(input.device());
+    sm80::Int8QuantRuntime::silu_and_mul(input.data_ptr(), output.data_ptr(),
+                                        scales.data_ptr<float>(), valid, int(rows), int(columns));
+}
+
 static void register_apis(pybind11::module_& m) {
     namespace py = pybind11;
     m.def("per_token_quant_int8", &per_token_quant_int8,
           py::arg("input"), py::arg("output"), py::arg("scales"), py::arg("scatter_indices") = std::nullopt);
+    m.def("silu_and_mul_quant_int8", &silu_and_mul_quant_int8,
+          py::arg("input"), py::arg("output"), py::arg("scales"), py::arg("valid_rows") = std::nullopt);
 }
 
 }  // namespace deep_gemm::quantization

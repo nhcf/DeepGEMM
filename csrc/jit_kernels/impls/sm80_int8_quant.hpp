@@ -31,6 +31,15 @@ static void __instantiate_kernel() {{
                     input, output, scale, scatter, columns, output_rows, top_k);
     }
 
+    static void silu_and_mul(const void* input, void* output, float* scale,
+                             const int* valid_rows, int rows, int columns) {
+        const int warps = rows < 128 ? 1 : 4;
+        const auto kernel = compile("sm80_silu_and_mul_quant_int8",
+                                    std::format("sm80_silu_and_mul_quant_int8_impl<{}, {}>",
+                                                warps, valid_rows != nullptr));
+        jit->launch(kernel, {.grid_dim = dim3((rows + warps - 1) / warps), .block_dim = dim3(warps * 32)},
+                    input, output, scale, valid_rows, rows, columns);
+    }
 };
 
 }  // namespace deep_gemm::sm80
