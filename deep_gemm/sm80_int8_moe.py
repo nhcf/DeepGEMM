@@ -1,4 +1,4 @@
-"""SM80 W8A8 MoE routing and reduction helpers."""
+"""SM80 W8A8 MoE routing, reduction, and end-to-end forward helpers."""
 
 from __future__ import annotations
 
@@ -6,6 +6,12 @@ import torch
 import triton
 import triton.language as tl
 
+from . import _C
+
+_MAX_SMALL_BATCH_TOKENS = 128
+_DECODE_ROUTE_TILE_M = 16
+_PREFILL_ALIGN = 32
+_PREFILL_REDUCE_BLOCK = 1024
 
 @triton.jit
 def _measure_expert_ranges(
@@ -144,3 +150,49 @@ def reduce_expert_output(source, inverse, weights, output, *, block=None):
         enable_fp_fusion=False,
     )
     return output
+
+
+def sm80_w8a8_moe_forward(
+    x,
+    ids,
+    weights,
+    w13,
+    w13_scale,
+    w2,
+    w2_scale,
+    *,
+    align_fn=None,
+    use_prefill_route=None,
+):
+    """Execute end-to-end SM80 W8A8 INT8 routed MoE forward (top_k=6)."""
+    if use_prefill_route is None:
+        use_prefill_route = x.shape[0] > _MAX_SMALL_BATCH_TOKENS
+    rows = ids.numel()
+    num_experts = w13.shape[0]
+    gemm = _C.m_grouped_gemm_int8_int8_bf16_nt_nopad
+    width = w2.shape[2]
+    if use_prefill_route:
+        inverse, counts = compact_expert_routes(
+            ids, num_experts, _PREFILL_ALIGN, align_fn=align_fn
+        )
+    else:
+        inverse = torch.empty_like(ids, dtype=torch.int32)
+        route_slots = inverse.new_empty(rows)
+        counts = inverse.new_empty(num_experts)
+        _C.build_moe_route(
+            ids, inverse.view(-1), route_slots, counts, _DECODE_ROUTE_TILE_M
+        )
+
+    xq = x.new_empty((rows, x.shape[1]), dtype=torch.int8)
+    scale = weights.new_empty(rows)
+    _C.per_token_quant_int8(x, xq, scale, inverse)
+    gate_up = x.new_empty((rows, w13.shape[1]))
+    gemm((xq, scale), (w13, w13_scale), gate_up, None, counts)
+    activation = xq.view(-1)[: rows * width].view(rows, width)
+    _C.silu_and_mul_quant_int8(gate_up, activation, scale)
+    down = x.new_empty((rows, w2.shape[1]))
+    gemm((activation, scale), (w2, w2_scale), down, None, counts)
+    block = _PREFILL_REDUCE_BLOCK if use_prefill_route else None
+    return reduce_expert_output(
+        down, inverse, weights, x.new_empty(x.shape), block=block
+    )
