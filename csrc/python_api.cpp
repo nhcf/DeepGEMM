@@ -11,6 +11,7 @@
 #include "apis/experimental.hpp"
 #include "apis/hyperconnection.hpp"
 #include "apis/gemm.hpp"
+#include "apis/sm80_int8_quant.hpp"
 #include "apis/sm80_compact_moe_route.hpp"
 #include "apis/layout.hpp"
 #include "apis/locality_domain.hpp"
@@ -44,6 +45,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::einsum::register_apis(m);
     deep_gemm::hyperconnection::register_apis(m);
     deep_gemm::gemm::register_apis(m);
+    deep_gemm::quantization::register_apis(m);
     deep_gemm::moe_route::register_apis(m);
     deep_gemm::layout::register_apis(m);
     deep_gemm::mega_moe::inference::register_apis(m);
