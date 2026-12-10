@@ -51,6 +51,9 @@ struct SM80Int8Config {
         const bool vector_aligned = k_aligned && (ab & 15) == 0;
         const bool compact = layout == sm80::Compact;
         const bool routed = problem.routed_out != nullptr;
+        const bool gather_a = !routed && problem.route_slots != nullptr;
+        if (gather_a && kind != SM80Int8KernelKind::Prefill)
+            return false;
 
         if (inline_plan) {
             const int threads = num_threads();
@@ -203,6 +206,10 @@ static SM80Int8Config get_sm80_int8_heuristic_config(const GemmDesc& desc, const
     const bool masked = layout == sm80::Masked;
     if (!compact && !masked)
         return {SM80Int8KernelKind::Grouped, 1, 4, 0, 0, aligned, false};
+    if (problem.routed_out == nullptr && problem.route_slots != nullptr) {
+        const int bk = (desc.k >= 128 && desc.k % 128 == 0) ? 128 : 64;
+        return {SM80Int8KernelKind::Prefill, 8, 8, bk, 3, aligned, false, true};
+    }
 
     const int rows = masked ? desc.expected_m : 1 + (desc.m - 1) / desc.num_groups;
     const int row_groups = compact && rows >= 96 ? 8 :

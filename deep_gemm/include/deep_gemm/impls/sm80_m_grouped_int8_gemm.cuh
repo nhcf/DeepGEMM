@@ -230,7 +230,7 @@ sm80_m_grouped_int8_short_k_gemm_impl(Problem p) {
 #endif
 }
 
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int kNumStages, bool kIsShortK, bool kWithSwizzle>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int kNumStages, bool kIsShortK, bool kWithSwizzle, bool kWithGatherA>
 CUTLASS_GLOBAL __launch_bounds__(256) void
 sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
@@ -303,7 +303,8 @@ sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
     for (int i = 0; i < kAIters; ++ i) {
         const int a_row = begin + copy_row0 + i * kRowStride;
         a_valid[i] = a_row < end;
-        a_ptr[i] = a_valid[i] ? (p.a + int64_t(a_row) * p.k + copy_col) : p.a;
+        const int src_row = (kWithGatherA and a_valid[i]) ? p.route_slots[a_row] : a_row;
+        a_ptr[i] = a_valid[i] ? (p.a + int64_t(src_row) * p.k + copy_col) : p.a;
     }
 
     auto copy_k_tile = [&](int8_t* stage, const int k_offset) {
@@ -428,7 +429,12 @@ sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
         #pragma unroll
         for (int half = 0; half < 2; ++ half) {
             const int row = begin + warp_m + 16 * m + (lane >> 2) + half * 8;
-            as_reg[m][half] = (row < end) ? p.as[row] : 0.0f;
+            if (row < end) {
+                const int src_row = kWithGatherA ? p.route_slots[row] : row;
+                as_reg[m][half] = p.as[src_row];
+            } else {
+                as_reg[m][half] = 0.0f;
+            }
         }
     }
     #pragma unroll

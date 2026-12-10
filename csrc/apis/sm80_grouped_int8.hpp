@@ -47,16 +47,18 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
                                  const std::optional<torch::Tensor>& m_indices,
                                  const pybind11::object& configs,
                                  const std::optional<torch::Tensor>& route_slots = std::nullopt,
-                                 const std::optional<torch::Tensor>& route_weights = std::nullopt) {
+                                 const std::optional<torch::Tensor>& route_weights = std::nullopt,
+                                 const std::optional<torch::Tensor>& gather_indices = std::nullopt) {
     const auto& [a, sa] = lhs;
     const auto& [b, sb] = rhs;
     const bool masked = layout == sm80::Masked;
     const bool counts = layout == sm80::Compact || masked;
     const auto override_cfg = parse_optional_sm80_config(configs);
     DG_HOST_ASSERT(a.is_cuda() && expected_m >= 0);
+    const bool gather_a = gather_indices.has_value();
     DG_HOST_ASSERT(a.dim() == (masked ? 3 : 2) && b.dim() == 3);
     const auto experts = b.size(0), n = b.size(1), k = b.size(2);
-    const auto m = a.size(-2);
+    const auto m = gather_a ? gather_indices->size(0) : a.size(-2);
     DG_HOST_ASSERT(experts > 0 && experts <= 4096 && n > 0 && n <= 65535 * 32 && k > 0 && k <= 131071);
     DG_HOST_ASSERT(m <= (INT32_MAX - 64) / (masked ? experts : 1));
     DG_HOST_ASSERT(a.size(-1) == k && (!masked || a.size(0) == experts));
@@ -75,11 +77,16 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
     const bool routed = route_slots.has_value();
     check(out, routed ? torch::kFloat32 : torch::kBFloat16);
     if (routed) {
-        DG_HOST_ASSERT(layout == sm80::Compact && m <= 256 && m <= experts * 8 && route_weights);
+        DG_HOST_ASSERT(!gather_a && layout == sm80::Compact && m <= 256 && m <= experts * 8 && route_weights);
         check(*route_slots, torch::kInt32);
         check(*route_weights, torch::kFloat32);
         DG_HOST_ASSERT(route_slots->dim() == 1 && route_slots->numel() == m &&
                        route_weights->dim() == 1 && route_weights->numel() == m);
+    }
+    if (gather_a) {
+        DG_HOST_ASSERT(layout == sm80::Compact && !masked && a.dim() == 2 && a.size(0) > 0);
+        check(*gather_indices, torch::kInt32);
+        DG_HOST_ASSERT(gather_indices->dim() == 1);
     }
     check(metadata, torch::kInt32);
     if (m_indices.has_value()) {
@@ -87,10 +94,15 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
         DG_HOST_ASSERT(m_indices->dim() == 1 && m_indices->size(0) == m);
     }
     DG_HOST_ASSERT(metadata.dim() == 1 && metadata.size(0) == (counts ? experts : m));
-    const auto leading = a.sizes().slice(0, a.dim() - 1);
-    DG_HOST_ASSERT(out.dim() == a.dim() && out.size(-1) == n &&
-                   out.sizes().slice(0, out.dim() - 1) == leading);
-    check_scale(sa, leading);
+    if (gather_a) {
+        DG_HOST_ASSERT(out.dim() == 2 && out.size(0) == m && out.size(1) == n);
+        check_scale(sa, a.sizes().slice(0, 1));
+    } else {
+        const auto leading = a.sizes().slice(0, a.dim() - 1);
+        DG_HOST_ASSERT(out.dim() == a.dim() && out.size(-1) == n &&
+                       out.sizes().slice(0, out.dim() - 1) == leading);
+        check_scale(sa, leading);
+    }
     check_scale(sb, b.sizes().slice(0, 2));
 
     const c10::cuda::CUDAGuard guard(a.device());
@@ -117,7 +129,7 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
         .metadata = metadata.data_ptr<int>(), .plan = nullptr,
         .m = desc.m, .n = desc.n, .k = desc.k, .experts = desc.num_groups,
         .routed_out = routed ? out.data_ptr<float>() : nullptr,
-        .route_slots = routed ? route_slots->data_ptr<int>() : nullptr,
+        .route_slots = routed ? route_slots->data_ptr<int>() : (gather_a ? gather_indices->data_ptr<int>() : nullptr),
         .route_weights = routed ? route_weights->data_ptr<float>() : nullptr,
     };
     SM80MGroupedInt8GemmRuntime::compile_and_launch(desc, layout, problem, a.device(), override_cfg);
@@ -128,10 +140,13 @@ static void m_grouped_gemm_int8_int8_bf16_nt_nopad(
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
     const torch::Tensor& out, const std::optional<torch::Tensor>& m_indices,
     const std::optional<torch::Tensor>& m_rows,
-    const pybind11::object& configs) {
+    const pybind11::object& configs,
+    const std::optional<torch::Tensor>& gather_indices) {
     if (m_rows.has_value()) {
-        run_sm80_grouped_int8(lhs, rhs, out, *m_rows, sm80::Compact, 0, m_indices, configs);
+        run_sm80_grouped_int8(lhs, rhs, out, *m_rows, sm80::Compact, 0, m_indices, configs,
+                              std::nullopt, std::nullopt, gather_indices);
     } else {
+        DG_HOST_ASSERT(!gather_indices.has_value() && "gather_indices requires m_rows compact layout");
         DG_HOST_ASSERT(m_indices.has_value() && "a row label is required when m_rows is absent");
         run_sm80_grouped_int8(lhs, rhs, out, *m_indices, sm80::Labeled, 0, std::nullopt, configs);
     }
@@ -202,7 +217,8 @@ static void register_sm80_grouped_int8_apis(pybind11::module_& m) {
           py::arg("route_slots"), py::arg("route_weights"), py::arg("configs") = py::none());
     m.def("m_grouped_gemm_int8_int8_bf16_nt_nopad", &m_grouped_gemm_int8_int8_bf16_nt_nopad,
           py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_indices"),
-          py::arg("m_rows") = std::nullopt, py::arg("configs") = py::none());
+          py::arg("m_rows") = std::nullopt, py::arg("configs") = py::none(),
+          py::arg("gather_indices") = std::nullopt);
     m.def("m_grouped_gemm_int8_int8_bf16_nt_contiguous", &m_grouped_gemm_int8_int8_bf16_nt_contiguous,
           py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_indices"),
           py::arg("configs") = py::none());
