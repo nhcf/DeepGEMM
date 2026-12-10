@@ -55,6 +55,7 @@ def load_sm80_int8_lut_file(file_path: str | Path) -> int:
                 "block_k": int(entry.get("block_k", 0)),
                 "stages": int(entry.get("stages", 0)),
                 "inline_plan": bool(entry.get("inline_plan", False)),
+                "swizzle": bool(entry.get("swizzle", True)),
             }
             set_sm80_int8_lut_entry(layout, num_groups, n, k, m_max, cfg)
             count += 1

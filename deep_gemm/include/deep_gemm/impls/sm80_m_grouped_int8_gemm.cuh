@@ -230,7 +230,7 @@ sm80_m_grouped_int8_short_k_gemm_impl(Problem p) {
 #endif
 }
 
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int kNumStages, bool kIsShortK>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int kNumStages, bool kIsShortK, bool kWithSwizzle>
 CUTLASS_GLOBAL __launch_bounds__(256) void
 sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
@@ -250,8 +250,23 @@ sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
     auto* smem = reinterpret_cast<int8_t*>(smem_vec);
     auto stage_ptr = [&](const int s) -> int8_t* { return smem + s * kStageSize; };
 
-    const int tile = static_cast<int>(blockIdx.x);
-    const int first_col = static_cast<int>(blockIdx.y) * BLOCK_N;
+    int tile, first_col;
+    if constexpr (kWithSwizzle) {
+        constexpr int kGroupM = 8;
+        const int n_tiles = ceil_div(p.n, BLOCK_N);
+        const int m_tiles = static_cast<int>(gridDim.x) / n_tiles;
+        const int pid = static_cast<int>(blockIdx.x);
+        const int group_blocks = kGroupM * n_tiles;
+        const int group_id = pid / group_blocks;
+        const int first_m = group_id * kGroupM;
+        const int group_m = min(m_tiles - first_m, kGroupM);
+        const int in_group = pid % group_blocks;
+        tile = first_m + (in_group % group_m);
+        first_col = (in_group / group_m) * BLOCK_N;
+    } else {
+        tile = static_cast<int>(blockIdx.x);
+        first_col = static_cast<int>(blockIdx.y) * BLOCK_N;
+    }
 
     int begin, end;
     const int expert = sched::sm80::get_compact_expert<BLOCK_M>(p, tile, begin, end);

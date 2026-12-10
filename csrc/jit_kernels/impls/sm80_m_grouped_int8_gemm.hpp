@@ -39,9 +39,12 @@ public:
             const bool short_k_path = desc.k <= config.stages * config.block_k;
             const int smem_bytes = config.stages * (block_m + block_n) * config.block_k;
             launch_options.num_smem_bytes = smem_bytes;
+            if (config.swizzle)
+                launch_options.grid_dim = dim3(m_tiles * ceil_div(desc.n, block_n), 1, 1);
             kernel = compile("sm80_m_grouped_int8_prefill_gemm",
-                             std::format("sm80_m_grouped_int8_prefill_gemm_impl<{}, {}, {}, {}, {}>",
-                                         block_m, block_n, config.block_k, config.stages, short_k_path));
+                             std::format("sm80_m_grouped_int8_prefill_gemm_impl<{}, {}, {}, {}, {}, {}>",
+                                         block_m, block_n, config.block_k, config.stages,
+                                         short_k_path, config.swizzle));
         } else if (config.kind == SM80Int8KernelKind::ShortKNarrow) {
             kernel = compile("sm80_m_grouped_int8_short_k_narrow_gemm",
                              std::format("sm80_m_grouped_int8_short_k_narrow_gemm_impl<{}, {}, {}, {}, {}>",

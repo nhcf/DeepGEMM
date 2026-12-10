@@ -30,6 +30,7 @@ static SM80Int8Config parse_sm80_config_dict(const pybind11::dict& d) {
     if (d.contains("block_k")) cfg.block_k = d["block_k"].cast<int>();
     if (d.contains("stages")) cfg.stages = d["stages"].cast<int>();
     if (d.contains("inline_plan")) cfg.inline_plan = d["inline_plan"].cast<bool>();
+    if (d.contains("swizzle")) cfg.swizzle = d["swizzle"].cast<bool>();
     return cfg;
 }
 
@@ -180,6 +181,7 @@ static pybind11::list get_sm80_int8_lut_entries_py() {
             d["block_k"] = e.config.block_k;
             d["stages"] = e.config.stages;
             d["inline_plan"] = e.config.inline_plan;
+            d["swizzle"] = e.config.swizzle;
             py_entries.append(d);
         }
         pybind11::dict item;

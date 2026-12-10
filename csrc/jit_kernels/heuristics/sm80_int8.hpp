@@ -30,6 +30,7 @@ struct SM80Int8Config {
     int stages = 0;
     bool aligned = false;
     bool inline_plan = false;
+    bool swizzle = true;
 
     int block_m() const {
         return kind == SM80Int8KernelKind::ShortK ? 64 : row_groups * 8;

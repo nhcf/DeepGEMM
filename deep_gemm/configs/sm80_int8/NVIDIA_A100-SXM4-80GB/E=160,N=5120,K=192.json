@@ -88,12 +88,13 @@
     },
     {
       "m_max": 0,
-      "kind": "grouped",
+      "kind": "prefill",
       "row_groups": 8,
       "warps": 8,
       "block_k": 64,
-      "stages": 0,
-      "inline_plan": false
+      "stages": 3,
+      "inline_plan": false,
+      "swizzle": true
     }
   ]
 }
