@@ -305,21 +305,51 @@ sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
         cute::cp_async_fence();
     };
 
+    constexpr bool kDoubleBuf = (BLOCK_K == 128);
     auto compute_stage = [&](const int8_t* data) {
-        #pragma unroll
-        for (int k = 0; k < BLOCK_K; k += 32) {
-            uint32_t a[kWarpM / 16][4], b[kWarpN / 8][2];
+        if constexpr (kDoubleBuf) {
+            constexpr int kSteps = BLOCK_K / 32;
+            uint32_t a[2][kWarpM / 16][4], b[2][kWarpN / 8][2];
             #pragma unroll
             for (int m = 0; m < kWarpM / 16; ++ m)
-                mma::sm80::load_a_fragment<BLOCK_K>(a[m], data, BLOCK_N + warp_m + m * 16, k);
+                mma::sm80::load_a_fragment<BLOCK_K>(a[0][m], data, BLOCK_N + warp_m + m * 16, 0);
             #pragma unroll
             for (int n = 0; n < kWarpN / 8; ++ n)
-                mma::sm80::load_b_fragment<BLOCK_K>(b[n], data, warp_n + n * 8, k);
+                mma::sm80::load_b_fragment<BLOCK_K>(b[0][n], data, warp_n + n * 8, 0);
             #pragma unroll
-            for (int m = 0; m < kWarpM / 16; ++ m)
+            for (int step = 0; step < kSteps; ++ step) {
+                const int cur = step & 1;
+                if (step + 1 < kSteps) {
+                    const int nxt = cur ^ 1;
+                    #pragma unroll
+                    for (int m = 0; m < kWarpM / 16; ++ m)
+                        mma::sm80::load_a_fragment<BLOCK_K>(a[nxt][m], data, BLOCK_N + warp_m + m * 16, (step + 1) * 32);
+                    #pragma unroll
+                    for (int n = 0; n < kWarpN / 8; ++ n)
+                        mma::sm80::load_b_fragment<BLOCK_K>(b[nxt][n], data, warp_n + n * 8, (step + 1) * 32);
+                }
+                #pragma unroll
+                for (int m = 0; m < kWarpM / 16; ++ m)
+                    #pragma unroll
+                    for (int n = 0; n < kWarpN / 8; ++ n)
+                        mma::sm80::INT8MMA::fma(acc[m][n], a[cur][m], b[cur][n]);
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < BLOCK_K; k += 32) {
+                uint32_t a[kWarpM / 16][4], b[kWarpN / 8][2];
+                #pragma unroll
+                for (int m = 0; m < kWarpM / 16; ++ m)
+                    mma::sm80::load_a_fragment<BLOCK_K>(a[m], data, BLOCK_N + warp_m + m * 16, k);
                 #pragma unroll
                 for (int n = 0; n < kWarpN / 8; ++ n)
-                    mma::sm80::INT8MMA::fma(acc[m][n], a[m], b[n]);
+                    mma::sm80::load_b_fragment<BLOCK_K>(b[n], data, warp_n + n * 8, k);
+                #pragma unroll
+                for (int m = 0; m < kWarpM / 16; ++ m)
+                    #pragma unroll
+                    for (int n = 0; n < kWarpN / 8; ++ n)
+                        mma::sm80::INT8MMA::fma(acc[m][n], a[m], b[n]);
+            }
         }
     };
 
