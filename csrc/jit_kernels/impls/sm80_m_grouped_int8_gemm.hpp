@@ -14,9 +14,12 @@ public:
                                    sm80::Problem problem, const torch::Device& device) {
         (void)device;
         const auto config = get_sm80_int8_config(desc, layout, problem);
+        const bool masked = layout == sm80::Masked;
+        const int block_m = config.block_m();
         const int block_n = config.block_n();
+        const int m_tiles = masked ? ceil_div(desc.m, block_m) : desc.m;
         const auto launch_options = deep_jit::cuda::LaunchOptions {
-            .grid_dim = dim3(desc.m, ceil_div(desc.n, block_n), 1),
+            .grid_dim = dim3(m_tiles, ceil_div(desc.n, block_n), masked ? desc.num_groups : 1),
             .block_dim = dim3(config.num_threads(), 1, 1),
         };
         const auto kernel = compile("sm80_m_grouped_int8_gemm",

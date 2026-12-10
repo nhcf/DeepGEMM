@@ -138,14 +138,32 @@ template <Layout kLayout, int kNumRowGroups, int kNumWarps, bool kIsAligned, int
 CUTLASS_GLOBAL __launch_bounds__(kNumWarps * 32) void
 sm80_m_grouped_int8_gemm_impl(Problem p) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
-    DG_STATIC_ASSERT(kLayout == Labeled, "Only Labeled layout is enabled in initial PR");
+    DG_STATIC_ASSERT(kLayout == Labeled or kLayout == Contiguous or kLayout == Masked,
+                     "Compact layout is not enabled yet");
+    constexpr int BLOCK_M = kNumRowGroups * 8;
     constexpr int BLOCK_N = kNumWarps * 16;
     const int tile = static_cast<int>(blockIdx.x);
-    const int begin = tile;
-    const int end = tile + 1;
-    const int expert = p.metadata[tile];
-    if (expert < 0 or expert >= p.experts)
-        return;
+    int expert, begin, end;
+    if constexpr (kLayout == Masked) {
+        expert = static_cast<int>(blockIdx.z);
+        const int local_begin = tile * BLOCK_M;
+        const int local_end = min(p.metadata[expert], p.m);
+        if (local_begin >= local_end)
+            return;
+        begin = expert * p.m + local_begin;
+        end = expert * p.m + local_end;
+    } else {
+        begin = tile;
+        end = tile + 1;
+        expert = p.metadata[tile];
+        if (expert < 0 or expert >= p.experts) {
+            if constexpr (kLayout == Contiguous)
+                for (int col = static_cast<int>(blockIdx.y) * BLOCK_N + static_cast<int>(threadIdx.x);
+                     col < min((static_cast<int>(blockIdx.y) + 1) * BLOCK_N, p.n); col += static_cast<int>(blockDim.x))
+                    p.out[int64_t(begin) * p.n + col] = __float2bfloat16(0.0f);
+            return;
+        }
+    }
 
     // NOTES: W @ A.T places the narrow token tile on the eight-column MMA axis.
     const int lane = static_cast<int>(threadIdx.x) & 31;
