@@ -1,0 +1,36 @@
+{
+  "device_name": "NVIDIA_A100-SXM4-80GB",
+  "layout": "compact",
+  "num_groups": 128,
+  "n": 5120,
+  "k": 256,
+  "entries": [
+    {
+      "m_max": 512,
+      "kind": "grouped",
+      "row_groups": 1,
+      "warps": 4,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": true
+    },
+    {
+      "m_max": 1024,
+      "kind": "grouped",
+      "row_groups": 2,
+      "warps": 4,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": true
+    },
+    {
+      "m_max": 0,
+      "kind": "grouped",
+      "row_groups": 4,
+      "warps": 8,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": false
+    }
+  ]
+}

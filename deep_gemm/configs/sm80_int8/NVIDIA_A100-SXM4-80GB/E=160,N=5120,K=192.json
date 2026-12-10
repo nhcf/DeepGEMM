@@ -1,0 +1,99 @@
+{
+  "device_name": "NVIDIA_A100-SXM4-80GB",
+  "layout": "compact",
+  "num_groups": 160,
+  "n": 5120,
+  "k": 192,
+  "entries": [
+    {
+      "m_max": 24,
+      "kind": "grouped",
+      "row_groups": 1,
+      "warps": 8,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": true
+    },
+    {
+      "m_max": 48,
+      "kind": "grouped",
+      "row_groups": 1,
+      "warps": 4,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": true
+    },
+    {
+      "m_max": 96,
+      "kind": "grouped",
+      "row_groups": 1,
+      "warps": 8,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": true
+    },
+    {
+      "m_max": 192,
+      "kind": "short_k_narrow",
+      "row_groups": 1,
+      "warps": 4,
+      "block_k": 64,
+      "stages": 3,
+      "inline_plan": true
+    },
+    {
+      "m_max": 384,
+      "kind": "grouped",
+      "row_groups": 1,
+      "warps": 8,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": true
+    },
+    {
+      "m_max": 768,
+      "kind": "short_k_narrow",
+      "row_groups": 1,
+      "warps": 8,
+      "block_k": 64,
+      "stages": 3,
+      "inline_plan": true
+    },
+    {
+      "m_max": 1024,
+      "kind": "short_k_narrow",
+      "row_groups": 2,
+      "warps": 8,
+      "block_k": 64,
+      "stages": 3,
+      "inline_plan": true
+    },
+    {
+      "m_max": 2048,
+      "kind": "short_k_narrow",
+      "row_groups": 2,
+      "warps": 4,
+      "block_k": 64,
+      "stages": 3,
+      "inline_plan": true
+    },
+    {
+      "m_max": 4096,
+      "kind": "grouped",
+      "row_groups": 4,
+      "warps": 8,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": false
+    },
+    {
+      "m_max": 0,
+      "kind": "grouped",
+      "row_groups": 8,
+      "warps": 8,
+      "block_k": 64,
+      "stages": 0,
+      "inline_plan": false
+    }
+  ]
+}
