@@ -230,7 +230,7 @@ sm80_m_grouped_int8_short_k_gemm_impl(Problem p) {
 #endif
 }
 
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int kNumStages>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int kNumStages, bool kIsShortK>
 CUTLASS_GLOBAL __launch_bounds__(256) void
 sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
@@ -353,27 +353,57 @@ sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
         }
     };
 
-    #pragma unroll
-    for (int s = 0; s < kNumStages - 1; ++ s)
-        copy_k_tile(stage_ptr(s), s * BLOCK_K);
-    for (int q = 0; q < k_tiles; q += kNumStages) {
-        #pragma unroll
-        for (int s = 0; s < kNumStages; ++ s) {
-            const int cur_q = q + s;
-            if (cur_q >= k_tiles)
-                break;
-            const int next_q = cur_q + kNumStages - 1;
-            if (next_q < k_tiles) {
-                cute::cp_async_wait<kNumStages - 2>();
-                __syncthreads();
-                copy_k_tile(stage_ptr((s + kNumStages - 1) % kNumStages), next_q * BLOCK_K);
+    if constexpr (kIsShortK) {
+        if (k_tiles == kNumStages) {
+            #pragma unroll
+            for (int q = 0; q < kNumStages; ++ q)
+                copy_k_tile(stage_ptr(q), q * BLOCK_K);
+            if constexpr (kNumStages == 3) {
+                cute::cp_async_wait<2>(); __syncthreads(); compute_stage(stage_ptr(0));
+                cute::cp_async_wait<1>(); __syncthreads(); compute_stage(stage_ptr(1));
+                cute::cp_async_wait<0>(); __syncthreads(); compute_stage(stage_ptr(2));
             } else {
-                cute::cp_async_wait<0>();
-                __syncthreads();
+                cute::cp_async_wait<3>(); __syncthreads(); compute_stage(stage_ptr(0));
+                cute::cp_async_wait<2>(); __syncthreads(); compute_stage(stage_ptr(1));
+                cute::cp_async_wait<1>(); __syncthreads(); compute_stage(stage_ptr(2));
+                cute::cp_async_wait<0>(); __syncthreads(); compute_stage(stage_ptr(3));
             }
-            compute_stage(stage_ptr(s));
+        } else {
+            #pragma unroll
+            for (int q = 0; q < kNumStages; ++ q)
+                if (q < k_tiles)
+                    copy_k_tile(stage_ptr(q), q * BLOCK_K);
+            cute::cp_async_wait<0>();
+            __syncthreads();
+            #pragma unroll
+            for (int q = 0; q < kNumStages; ++ q)
+                if (q < k_tiles)
+                    compute_stage(stage_ptr(q));
+        }
+    } else {
+        #pragma unroll
+        for (int s = 0; s < kNumStages - 1; ++ s)
+            copy_k_tile(stage_ptr(s), s * BLOCK_K);
+        for (int q = 0; q < k_tiles; q += kNumStages) {
+            #pragma unroll
+            for (int s = 0; s < kNumStages; ++ s) {
+                const int cur_q = q + s;
+                if (cur_q >= k_tiles)
+                    break;
+                const int next_q = cur_q + kNumStages - 1;
+                if (next_q < k_tiles) {
+                    cute::cp_async_wait<kNumStages - 2>();
+                    __syncthreads();
+                    copy_k_tile(stage_ptr((s + kNumStages - 1) % kNumStages), next_q * BLOCK_K);
+                } else {
+                    cute::cp_async_wait<0>();
+                    __syncthreads();
+                }
+                compute_stage(stage_ptr(s));
+            }
         }
     }
+
     __syncthreads();
     auto* out_stage = reinterpret_cast<uint32_t (*)[BLOCK_N / 2]>(smem);
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -419,7 +449,7 @@ sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
         if (begin + r < end and first_col + c < p.n) {
             const int slot = (c / 2) ^ ((r & 7) * 4);
             const uint4 value = *reinterpret_cast<const uint4*>(&out_stage[r][slot]);
-            *reinterpret_cast<uint4*>(p.out + int64_t(begin + r) * p.n + first_col + c) = value;
+            ptx::st_global_cs(p.out + int64_t(begin + r) * p.n + first_col + c, value);
         }
     }
 #endif
