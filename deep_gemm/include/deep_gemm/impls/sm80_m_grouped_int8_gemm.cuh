@@ -134,17 +134,20 @@ sm80_staged_int8_mma(const Problem& p, const int expert, const int begin, const 
     cute::cp_async_wait<0>();
 }
 
-template <Layout kLayout, int kNumRowGroups, int kNumWarps, bool kIsAligned, int BLOCK_K = 0>
+template <Layout kLayout, int kNumRowGroups, int kNumWarps, bool kIsAligned,
+          int BLOCK_K = 0, bool kIsRouted = false>
 CUTLASS_GLOBAL __launch_bounds__(kNumWarps * 32) void
 sm80_m_grouped_int8_gemm_impl(Problem p) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
-    DG_STATIC_ASSERT(kLayout == Labeled or kLayout == Contiguous or kLayout == Masked,
-                     "Compact layout is not enabled yet");
     constexpr int BLOCK_M = kNumRowGroups * 8;
     constexpr int BLOCK_N = kNumWarps * 16;
     const int tile = static_cast<int>(blockIdx.x);
     int expert, begin, end;
-    if constexpr (kLayout == Masked) {
+    if constexpr (kLayout == Compact) {
+        expert = sched::sm80::get_compact_expert<BLOCK_M>(p, tile, begin, end);
+        if (expert < 0)
+            return;
+    } else if constexpr (kLayout == Masked) {
         expert = static_cast<int>(blockIdx.z);
         const int local_begin = tile * BLOCK_M;
         const int local_end = min(p.metadata[expert], p.m);
@@ -213,7 +216,15 @@ sm80_m_grouped_int8_gemm_impl(Problem p) {
             if (row < end and col < p.n) {
                 const float scaled = __fmul_rn(__int2float_rn(acc[group][elt]), p.as[row]);
                 const float result = __fmul_rn(scaled, p.bs[int64_t(expert) * p.n + col]);
-                p.out[int64_t(row) * p.n + col] = __float2bfloat16_rn(result);
+                const auto rounded = __float2bfloat16_rn(result);
+                if constexpr (kIsRouted) {
+                    const int route = p.route_slots[row];
+                    if (unsigned(route) < unsigned(p.m))
+                        p.routed_out[int64_t(route) * p.n + col] =
+                            __fmul_rn(__bfloat162float(rounded), p.route_weights[route]);
+                } else {
+                    p.out[int64_t(row) * p.n + col] = rounded;
+                }
             }
         }
     }

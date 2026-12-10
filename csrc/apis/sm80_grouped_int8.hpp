@@ -13,10 +13,14 @@ using Int8WithScale = std::pair<torch::Tensor, torch::Tensor>;
 
 static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale& rhs,
                                  const torch::Tensor& out, const torch::Tensor& metadata,
-                                 const sm80::Layout layout, const int expected_m) {
+                                 const sm80::Layout layout, const int expected_m,
+                                 const std::optional<torch::Tensor>& m_indices,
+                                 const std::optional<torch::Tensor>& route_slots = std::nullopt,
+                                 const std::optional<torch::Tensor>& route_weights = std::nullopt) {
     const auto& [a, sa] = lhs;
     const auto& [b, sb] = rhs;
     const bool masked = layout == sm80::Masked;
+    const bool counts = layout == sm80::Compact || masked;
     DG_HOST_ASSERT(a.is_cuda() && expected_m >= 0);
     DG_HOST_ASSERT(a.dim() == (masked ? 3 : 2) && b.dim() == 3);
     const auto experts = b.size(0), n = b.size(1), k = b.size(2);
@@ -36,9 +40,21 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
     };
     check(a, torch::kInt8);
     check(b, torch::kInt8);
-    check(out, torch::kBFloat16);
+    const bool routed = route_slots.has_value();
+    check(out, routed ? torch::kFloat32 : torch::kBFloat16);
+    if (routed) {
+        DG_HOST_ASSERT(layout == sm80::Compact && m <= 256 && m <= experts * 8 && route_weights);
+        check(*route_slots, torch::kInt32);
+        check(*route_weights, torch::kFloat32);
+        DG_HOST_ASSERT(route_slots->dim() == 1 && route_slots->numel() == m &&
+                       route_weights->dim() == 1 && route_weights->numel() == m);
+    }
     check(metadata, torch::kInt32);
-    DG_HOST_ASSERT(metadata.dim() == 1 && metadata.size(0) == (masked ? experts : m));
+    if (m_indices.has_value()) {
+        check(*m_indices, torch::kInt32);
+        DG_HOST_ASSERT(m_indices->dim() == 1 && m_indices->size(0) == m);
+    }
+    DG_HOST_ASSERT(metadata.dim() == 1 && metadata.size(0) == (counts ? experts : m));
     const auto leading = a.sizes().slice(0, a.dim() - 1);
     DG_HOST_ASSERT(out.dim() == a.dim() && out.size(-1) == n &&
                    out.sizes().slice(0, out.dim() - 1) == leading);
@@ -65,10 +81,12 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
     const auto problem = sm80::Problem {
         .a = a.data_ptr<int8_t>(), .as = sa.data_ptr<float>(),
         .b = b.data_ptr<int8_t>(), .bs = sb.data_ptr<float>(),
-        .out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+        .out = routed ? nullptr : reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
         .metadata = metadata.data_ptr<int>(), .plan = nullptr,
         .m = desc.m, .n = desc.n, .k = desc.k, .experts = desc.num_groups,
-        .routed_out = nullptr, .route_slots = nullptr, .route_weights = nullptr,
+        .routed_out = routed ? out.data_ptr<float>() : nullptr,
+        .route_slots = routed ? route_slots->data_ptr<int>() : nullptr,
+        .route_weights = routed ? route_weights->data_ptr<float>() : nullptr,
     };
     SM80MGroupedInt8GemmRuntime::compile_and_launch(desc, layout, problem, a.device());
 }
@@ -76,29 +94,47 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
 static void m_grouped_gemm_int8_int8_bf16_nt_nopad(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
-    const torch::Tensor& out, const std::optional<torch::Tensor>& m_indices) {
-    DG_HOST_ASSERT(m_indices.has_value() && "a row label is required");
-    run_sm80_grouped_int8(lhs, rhs, out, *m_indices, sm80::Labeled, 0);
+    const torch::Tensor& out, const std::optional<torch::Tensor>& m_indices,
+    const std::optional<torch::Tensor>& m_rows) {
+    if (m_rows.has_value()) {
+        run_sm80_grouped_int8(lhs, rhs, out, *m_rows, sm80::Compact, 0, m_indices);
+    } else {
+        DG_HOST_ASSERT(m_indices.has_value() && "a row label is required when m_rows is absent");
+        run_sm80_grouped_int8(lhs, rhs, out, *m_indices, sm80::Labeled, 0, std::nullopt);
+    }
 }
 
 static void m_grouped_gemm_int8_int8_bf16_nt_contiguous(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
     const torch::Tensor& out, const torch::Tensor& m_indices) {
-    run_sm80_grouped_int8(lhs, rhs, out, m_indices, sm80::Contiguous, 0);
+    run_sm80_grouped_int8(lhs, rhs, out, m_indices, sm80::Contiguous, 0, std::nullopt);
 }
 
 static void m_grouped_gemm_int8_int8_bf16_nt_masked(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
     const torch::Tensor& out, const torch::Tensor& masked_m, const int expected_m) {
-    run_sm80_grouped_int8(lhs, rhs, out, masked_m, sm80::Masked, expected_m);
+    run_sm80_grouped_int8(lhs, rhs, out, masked_m, sm80::Masked, expected_m, std::nullopt);
+}
+
+static void m_grouped_gemm_int8_int8_bf16_nt_routed(
+    const std::pair<torch::Tensor, torch::Tensor>& lhs,
+    const std::pair<torch::Tensor, torch::Tensor>& rhs,
+    const torch::Tensor& output, const torch::Tensor& counts,
+    const torch::Tensor& route_slots, const torch::Tensor& route_weights) {
+    run_sm80_grouped_int8(lhs, rhs, output, counts, sm80::Compact, 0, std::nullopt,
+                         route_slots, route_weights);
 }
 
 static void register_sm80_grouped_int8_apis(pybind11::module_& m) {
     namespace py = pybind11;
+    m.def("m_grouped_gemm_int8_int8_bf16_nt_routed", &m_grouped_gemm_int8_int8_bf16_nt_routed,
+          py::arg("lhs"), py::arg("rhs"), py::arg("output"), py::arg("counts"),
+          py::arg("route_slots"), py::arg("route_weights"));
     m.def("m_grouped_gemm_int8_int8_bf16_nt_nopad", &m_grouped_gemm_int8_int8_bf16_nt_nopad,
-          py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_indices"));
+          py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_indices"),
+          py::arg("m_rows") = std::nullopt);
     m.def("m_grouped_gemm_int8_int8_bf16_nt_contiguous", &m_grouped_gemm_int8_int8_bf16_nt_contiguous,
           py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_indices"));
     m.def("m_grouped_gemm_int8_int8_bf16_nt_masked", &m_grouped_gemm_int8_int8_bf16_nt_masked,

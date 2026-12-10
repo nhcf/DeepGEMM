@@ -64,6 +64,7 @@ from ._C import (
     k_grouped_bf16_gemm_tn_contiguous,
     # SM80 grouped INT8 GEMMs
     m_grouped_gemm_int8_int8_bf16_nt_nopad,
+    m_grouped_gemm_int8_int8_bf16_nt_routed,
     m_grouped_gemm_int8_int8_bf16_nt_contiguous,
     m_grouped_gemm_int8_int8_bf16_nt_masked,
     # MegaGate kernels
