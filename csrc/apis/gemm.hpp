@@ -11,6 +11,7 @@
 #include "../jit_kernels/impls/smxx_cublaslt.hpp"
 
 #include "layout.hpp"
+#include "sm80_grouped_int8.hpp"
 
 namespace deep_gemm::gemm {
 
@@ -838,6 +839,7 @@ static void batched_symm(const torch::Tensor& a, const torch::Tensor& b,
 }
 
 static void register_apis(pybind11::module_& m) {
+    register_sm80_grouped_int8_apis(m);
 
     // FP8 FP4 GEMMs
     m.def("fp8_fp4_gemm_nt", &fp8_fp4_gemm_nt,

@@ -1,0 +1,205 @@
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cute/arch/copy_sm80.hpp>
+
+#include <deep_gemm/common/compile.cuh>
+#include <deep_gemm/common/exception.cuh>
+#include <deep_gemm/common/sm80_grouped_int8.cuh>
+#include <deep_gemm/common/utils.cuh>
+#include <deep_gemm/mma/sm80.cuh>
+#include <deep_gemm/ptx/sm80.cuh>
+#include <deep_gemm/scheduler/sm80_m_grouped_int8.cuh>
+
+namespace deep_gemm::sm80 {
+
+template <bool kIsAligned>
+CUTLASS_DEVICE uint32_t
+load_fragment(const int8_t* row, const int col, const int k, const bool valid_row) {
+    if (not valid_row)
+        return 0;
+    if constexpr (kIsAligned)
+        return *reinterpret_cast<const uint32_t*>(row + col);
+    uint32_t value = 0;
+    #pragma unroll
+    for (int b = 0; b < 4; ++ b)
+        if (col + b < k)
+            value |= uint32_t(static_cast<uint8_t>(row[col + b])) << (8 * b);
+    return value;
+}
+
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int kNumThreads>
+CUTLASS_DEVICE void
+copy_stage(int8_t* stage, const Problem& p, const int expert,
+           const int begin, const int end, const int first_col, const int k_begin) {
+    constexpr int kStrips = BLOCK_K / 16;
+    constexpr int kPieces = (BLOCK_N + BLOCK_M) * kStrips;
+    for (int part = static_cast<int>(threadIdx.x); part < kPieces; part += kNumThreads) {
+        const int row = part / kStrips;
+        const int col = (part % kStrips) * 16;
+        const int k = k_begin + col;
+        if (row < BLOCK_N) {
+            const int out_col = first_col + row;
+            const bool valid = k < p.k and out_col < p.n;
+            const int8_t* src = valid ? p.b + (int64_t(expert) * p.n + out_col) * p.k + k : p.b;
+            ptx::cp_async_zfill_16(stage + mma::sm80::get_swizzled_smem_offset<BLOCK_K>(row, col), src, valid);
+        } else {
+            const int a_row = begin + (row - BLOCK_N);
+            const bool valid = k < p.k and a_row < end;
+            const int8_t* src = valid ? p.a + int64_t(a_row) * p.k + k : p.a;
+            ptx::cp_async_zfill_16(stage + mma::sm80::get_swizzled_smem_offset<BLOCK_K>(row, col), src, valid);
+        }
+    }
+    cute::cp_async_fence();
+}
+
+template <int kNumRowGroups, int kNumWarps, int BLOCK_K>
+CUTLASS_DEVICE void
+sm80_staged_int8_mma(const Problem& p, const int expert, const int begin, const int end, int (&acc)[kNumRowGroups][4]) {
+    constexpr int BLOCK_M = kNumRowGroups * 8;
+    constexpr int BLOCK_N = kNumWarps * 16;
+    constexpr int kStageSize = (BLOCK_M + BLOCK_N) * BLOCK_K;
+    constexpr int kNumStages = 3;
+    __shared__ alignas(16) int8_t tiles[kNumStages][kStageSize];
+    auto smem_tiles = utils::PatternVisitor([&](const uint32_t& i) { return tiles[i]; });
+
+    const int first_col = static_cast<int>(blockIdx.y) * BLOCK_N;
+    const int k_tiles = ceil_div(p.k, BLOCK_K);
+    auto compute_stage = [&](const int8_t* data) {
+        #pragma unroll
+        for (int k = 0; k < BLOCK_K; k += 32) {
+            if constexpr (kNumRowGroups >= 8) {
+                // NOTES: Wide tiles have enough regular shared transactions at this geometry;
+                // scalar fragments avoid the ldmatrix register pressure.
+                const int lane = static_cast<int>(threadIdx.x) & 31;
+                const int row = (static_cast<int>(threadIdx.x) >> 5) * 16 + (lane >> 2);
+                const int byte = k + (lane & 3) * 4;
+                auto load_word = [&](const int r, const int c) {
+                    return *reinterpret_cast<const uint32_t*>(data + mma::sm80::get_swizzled_smem_offset<BLOCK_K>(r, c));
+                };
+                const uint32_t a[4] = {
+                    load_word(row, byte), load_word(row + 8, byte),
+                    load_word(row, byte + 16), load_word(row + 8, byte + 16),
+                };
+                #pragma unroll
+                for (int group = 0; group < kNumRowGroups; ++ group) {
+                    const int x_row = BLOCK_N + group * 8 + (lane >> 2);
+                    const uint32_t b[2] = {load_word(x_row, byte), load_word(x_row, byte + 16)};
+                    mma::sm80::INT8MMA::fma(acc[group], a, b);
+                }
+            } else {
+                uint32_t a[4];
+                mma::sm80::load_a_fragment<BLOCK_K>(a, data, (static_cast<int>(threadIdx.x) >> 5) * 16, k);
+                #pragma unroll
+                for (int group = 0; group < kNumRowGroups; ++ group) {
+                    uint32_t b[2];
+                    mma::sm80::load_b_fragment<BLOCK_K>(b, data, BLOCK_N + group * 8, k);
+                    mma::sm80::INT8MMA::fma(acc[group], a, b);
+                }
+            }
+        }
+    };
+    if constexpr (BLOCK_K == 64) {
+        if (k_tiles <= kNumStages) {
+            #pragma unroll
+            for (int q = 0; q < kNumStages; ++ q)
+                if (q < k_tiles)
+                    copy_stage<BLOCK_M, BLOCK_N, BLOCK_K, kNumWarps * 32>(
+                        smem_tiles[q], p, expert, begin, end, first_col, q * BLOCK_K);
+            cute::cp_async_wait<0>();
+            __syncthreads();
+            #pragma unroll
+            for (int q = 0; q < kNumStages; ++ q)
+                if (q < k_tiles)
+                    compute_stage(smem_tiles[q]);
+            return;
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < kNumStages - 1; ++ q)
+        copy_stage<BLOCK_M, BLOCK_N, BLOCK_K, kNumWarps * 32>(
+            smem_tiles[q], p, expert, begin, end, first_col, q * BLOCK_K);
+    int stage = 0;
+    for (int q = 0; q < k_tiles; ++ q) {
+        cute::cp_async_wait<1>();
+        __syncthreads();
+        const int future_stage = stage == 0 ? kNumStages - 1 : stage - 1;
+        copy_stage<BLOCK_M, BLOCK_N, BLOCK_K, kNumWarps * 32>(
+            smem_tiles[future_stage], p, expert, begin, end, first_col, (q + kNumStages - 1) * BLOCK_K);
+        compute_stage(smem_tiles[stage]);
+        __syncthreads();
+        stage = stage == kNumStages - 1 ? 0 : stage + 1;
+    }
+    cute::cp_async_wait<0>();
+}
+
+template <Layout kLayout, int kNumRowGroups, int kNumWarps, bool kIsAligned, int BLOCK_K = 0>
+CUTLASS_GLOBAL __launch_bounds__(kNumWarps * 32) void
+sm80_m_grouped_int8_gemm_impl(Problem p) {
+#if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
+    DG_STATIC_ASSERT(kLayout == Labeled, "Only Labeled layout is enabled in initial PR");
+    constexpr int BLOCK_N = kNumWarps * 16;
+    const int tile = static_cast<int>(blockIdx.x);
+    const int begin = tile;
+    const int end = tile + 1;
+    const int expert = p.metadata[tile];
+    if (expert < 0 or expert >= p.experts)
+        return;
+
+    // NOTES: W @ A.T places the narrow token tile on the eight-column MMA axis.
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int lane_row = lane >> 2;
+    const int byte = (lane & 3) * 4;
+    const int out_col = static_cast<int>(blockIdx.y) * BLOCK_N + (static_cast<int>(threadIdx.x) >> 5) * 16 + lane_row;
+    int acc[kNumRowGroups][4] = {};
+    if constexpr (BLOCK_K > 0) {
+        sm80_staged_int8_mma<kNumRowGroups, kNumWarps, BLOCK_K>(p, expert, begin, end, acc);
+    } else {
+        const int8_t* w0 = p.b + (int64_t(expert) * p.n + min(out_col, p.n - 1)) * p.k;
+        const int8_t* w1 = p.b + (int64_t(expert) * p.n + min(out_col + 8, p.n - 1)) * p.k;
+        const bool valid_w0 = out_col < p.n, valid_w1 = out_col + 8 < p.n;
+        const int8_t* x[kNumRowGroups];
+        bool valid_x[kNumRowGroups];
+        #pragma unroll
+        for (int group = 0; group < kNumRowGroups; ++ group) {
+            const int row = begin + 8 * group + lane_row;
+            valid_x[group] = row < end;
+            x[group] = p.a + int64_t(valid_x[group] ? row : begin) * p.k;
+        }
+        #pragma unroll 4
+        for (int k = 0; k < p.k; k += 32) {
+            const int offset = k + byte;
+            const uint32_t a[4] = {
+                load_fragment<kIsAligned>(w0, offset, p.k, valid_w0),
+                load_fragment<kIsAligned>(w1, offset, p.k, valid_w1),
+                load_fragment<kIsAligned>(w0, offset + 16, p.k, valid_w0),
+                load_fragment<kIsAligned>(w1, offset + 16, p.k, valid_w1),
+            };
+            #pragma unroll
+            for (int group = 0; group < kNumRowGroups; ++ group) {
+                const uint32_t b[2] = {
+                    load_fragment<kIsAligned>(x[group], offset, p.k, valid_x[group]),
+                    load_fragment<kIsAligned>(x[group], offset + 16, p.k, valid_x[group]),
+                };
+                mma::sm80::INT8MMA::fma(acc[group], a, b);
+            }
+        }
+    }
+    #pragma unroll
+    for (int group = 0; group < kNumRowGroups; ++ group) {
+        #pragma unroll
+        for (int elt = 0; elt < 4; ++ elt) {
+            const int row = begin + 8 * group + (lane & 3) * 2 + (elt & 1);
+            const int col = out_col + ((elt & 2) << 2);
+            if (row < end and col < p.n) {
+                const float scaled = __fmul_rn(__int2float_rn(acc[group][elt]), p.as[row]);
+                const float result = __fmul_rn(scaled, p.bs[int64_t(expert) * p.n + col]);
+                p.out[int64_t(row) * p.n + col] = __float2bfloat16_rn(result);
+            }
+        }
+    }
+#endif
+}
+
+}  // namespace deep_gemm::sm80

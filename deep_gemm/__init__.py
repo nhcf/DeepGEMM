@@ -62,6 +62,8 @@ from ._C import (
     m_grouped_bf16_gemm_nn_contiguous,
     m_grouped_bf16_gemm_nt_masked,
     k_grouped_bf16_gemm_tn_contiguous,
+    # SM80 grouped INT8 GEMMs
+    m_grouped_gemm_int8_int8_bf16_nt_nopad,
     # MegaGate kernels
     bf16_mega_gate,
     # Einsum kernels
