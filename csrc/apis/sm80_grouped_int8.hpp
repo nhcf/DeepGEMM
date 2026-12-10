@@ -21,6 +21,7 @@ static SM80Int8Config parse_sm80_config_dict(const pybind11::dict& d) {
             if (ks == "grouped") cfg.kind = SM80Int8KernelKind::Grouped;
             else if (ks == "short_k") cfg.kind = SM80Int8KernelKind::ShortK;
             else if (ks == "short_k_narrow") cfg.kind = SM80Int8KernelKind::ShortKNarrow;
+            else if (ks == "prefill") cfg.kind = SM80Int8KernelKind::Prefill;
             else DG_HOST_ASSERT(false && "Unknown SM80 INT8 kernel kind");
         }
     }

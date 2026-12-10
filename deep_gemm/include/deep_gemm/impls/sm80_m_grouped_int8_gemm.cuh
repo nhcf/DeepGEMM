@@ -230,6 +230,170 @@ sm80_m_grouped_int8_short_k_gemm_impl(Problem p) {
 #endif
 }
 
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int kNumStages>
+CUTLASS_GLOBAL __launch_bounds__(256) void
+sm80_m_grouped_int8_prefill_gemm_impl(Problem p) {
+#if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 800)) or defined(__CLION_IDE__)
+    DG_STATIC_ASSERT(BLOCK_M == 64 or BLOCK_M == 128, "prefill_gemm supports BLOCK_M 64 or 128");
+    DG_STATIC_ASSERT(BLOCK_N == 64 or BLOCK_N == 128 or BLOCK_N == 256, "prefill_gemm supports BLOCK_N 64, 128 or 256");
+    DG_STATIC_ASSERT(BLOCK_K == 64 or BLOCK_K == 128, "prefill_gemm supports BLOCK_K 64 or 128");
+    DG_STATIC_ASSERT(kNumStages == 3 or kNumStages == 4, "prefill_gemm supports 3 or 4 stages");
+    constexpr int kNumWarps = 8;
+    constexpr int kNumThreads = kNumWarps * 32;
+    constexpr int kWarpCols = BLOCK_N >= 128 ? 4 : 2;
+    constexpr int kWarpRows = kNumWarps / kWarpCols;
+    constexpr int kWarpM = BLOCK_M / kWarpRows;
+    constexpr int kWarpN = BLOCK_N / kWarpCols;
+    constexpr int kStageSize = (BLOCK_M + BLOCK_N) * BLOCK_K;
+
+    extern __shared__ int4 smem_vec[];
+    auto* smem = reinterpret_cast<int8_t*>(smem_vec);
+    auto stage_ptr = [&](const int s) -> int8_t* { return smem + s * kStageSize; };
+
+    const int tile = static_cast<int>(blockIdx.x);
+    const int first_col = static_cast<int>(blockIdx.y) * BLOCK_N;
+
+    int begin, end;
+    const int expert = sched::sm80::get_compact_expert<BLOCK_M>(p, tile, begin, end);
+    if (expert < 0)
+        return;
+
+    const int k_tiles = p.k / BLOCK_K;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int warp_m = (warp / kWarpCols) * kWarpM;
+    const int warp_n = (warp % kWarpCols) * kWarpN;
+    int acc[kWarpM / 16][kWarpN / 8][4] = {};
+
+    // NOTES: Precompute global/shared base pointers once outside the K-loop
+    constexpr int kStrips = BLOCK_K / 16;
+    constexpr int kRowStride = kNumThreads / kStrips;
+    constexpr int kBIters = BLOCK_N / kRowStride;
+    constexpr int kAIters = BLOCK_M / kRowStride;
+    const int copy_col = (static_cast<int>(threadIdx.x) & (kStrips - 1)) * 16;
+    const int copy_row0 = static_cast<int>(threadIdx.x) / kStrips;
+    const int b_smem0 = mma::sm80::get_swizzled_smem_offset<BLOCK_K>(copy_row0, copy_col);
+    const int a_smem0 = mma::sm80::get_swizzled_smem_offset<BLOCK_K>(BLOCK_N + copy_row0, copy_col);
+
+    const int8_t* b_ptr[kBIters];
+    bool b_valid[kBIters];
+    #pragma unroll
+    for (int i = 0; i < kBIters; ++ i) {
+        const int out_col = first_col + copy_row0 + i * kRowStride;
+        b_valid[i] = out_col < p.n;
+        b_ptr[i] = b_valid[i] ? (p.b + (int64_t(expert) * p.n + out_col) * p.k + copy_col) : p.b;
+    }
+    const int8_t* a_ptr[kAIters];
+    bool a_valid[kAIters];
+    #pragma unroll
+    for (int i = 0; i < kAIters; ++ i) {
+        const int a_row = begin + copy_row0 + i * kRowStride;
+        a_valid[i] = a_row < end;
+        a_ptr[i] = a_valid[i] ? (p.a + int64_t(a_row) * p.k + copy_col) : p.a;
+    }
+
+    auto copy_k_tile = [&](int8_t* stage, const int k_offset) {
+        #pragma unroll
+        for (int i = 0; i < kBIters; ++ i) {
+            ptx::cp_async_zfill_16(stage + b_smem0 + i * kRowStride * BLOCK_K,
+                                   b_valid[i] ? (b_ptr[i] + k_offset) : p.b, b_valid[i]);
+        }
+        #pragma unroll
+        for (int i = 0; i < kAIters; ++ i) {
+            ptx::cp_async_zfill_16(stage + a_smem0 + i * kRowStride * BLOCK_K,
+                                   a_valid[i] ? (a_ptr[i] + k_offset) : p.a, a_valid[i]);
+        }
+        cute::cp_async_fence();
+    };
+
+    auto compute_stage = [&](const int8_t* data) {
+        #pragma unroll
+        for (int k = 0; k < BLOCK_K; k += 32) {
+            uint32_t a[kWarpM / 16][4], b[kWarpN / 8][2];
+            #pragma unroll
+            for (int m = 0; m < kWarpM / 16; ++ m)
+                mma::sm80::load_a_fragment<BLOCK_K>(a[m], data, BLOCK_N + warp_m + m * 16, k);
+            #pragma unroll
+            for (int n = 0; n < kWarpN / 8; ++ n)
+                mma::sm80::load_b_fragment<BLOCK_K>(b[n], data, warp_n + n * 8, k);
+            #pragma unroll
+            for (int m = 0; m < kWarpM / 16; ++ m)
+                #pragma unroll
+                for (int n = 0; n < kWarpN / 8; ++ n)
+                    mma::sm80::INT8MMA::fma(acc[m][n], a[m], b[n]);
+        }
+    };
+
+    #pragma unroll
+    for (int s = 0; s < kNumStages - 1; ++ s)
+        copy_k_tile(stage_ptr(s), s * BLOCK_K);
+    for (int q = 0; q < k_tiles; q += kNumStages) {
+        #pragma unroll
+        for (int s = 0; s < kNumStages; ++ s) {
+            const int cur_q = q + s;
+            if (cur_q >= k_tiles)
+                break;
+            const int next_q = cur_q + kNumStages - 1;
+            if (next_q < k_tiles) {
+                cute::cp_async_wait<kNumStages - 2>();
+                __syncthreads();
+                copy_k_tile(stage_ptr((s + kNumStages - 1) % kNumStages), next_q * BLOCK_K);
+            } else {
+                cute::cp_async_wait<0>();
+                __syncthreads();
+            }
+            compute_stage(stage_ptr(s));
+        }
+    }
+    __syncthreads();
+    auto* out_stage = reinterpret_cast<uint32_t (*)[BLOCK_N / 2]>(smem);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    float as_reg[kWarpM / 16][2];
+    #pragma unroll
+    for (int m = 0; m < kWarpM / 16; ++ m) {
+        #pragma unroll
+        for (int half = 0; half < 2; ++ half) {
+            const int row = begin + warp_m + 16 * m + (lane >> 2) + half * 8;
+            as_reg[m][half] = (row < end) ? p.as[row] : 0.0f;
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < kWarpN / 8; ++ n) {
+        const int col = first_col + warp_n + 8 * n + (lane & 3) * 2;
+        if (col >= p.n)
+            continue;
+        const float2 bs = *reinterpret_cast<const float2*>(p.bs + int64_t(expert) * p.n + col);
+        #pragma unroll
+        for (int m = 0; m < kWarpM / 16; ++ m) {
+            const float scale0 = as_reg[m][0];
+            const float scale1 = as_reg[m][1];
+            #pragma unroll
+            for (int half = 0; half < 2; ++ half) {
+                const int row = begin + warp_m + 16 * m + (lane >> 2) + half * 8;
+                if (row >= end)
+                    continue;
+                const float scale = (half == 0) ? scale0 : scale1;
+                const float left = __fmul_rn(__fmul_rn(__int2float_rn(acc[m][n][half * 2]), scale), bs.x);
+                const float right = __fmul_rn(__fmul_rn(__int2float_rn(acc[m][n][half * 2 + 1]), scale), bs.y);
+                __nv_bfloat162 pair = __floats2bfloat162_rn(left, right);
+                const int local_row = row - begin;
+                const int local_col = (col - first_col) / 2;
+                out_stage[local_row][local_col ^ ((local_row & 7) * 4)] =
+                    *reinterpret_cast<uint32_t*>(&pair);
+            }
+        }
+    }
+    __syncthreads();
+    constexpr int kRowVec = BLOCK_N / 8;
+    for (int i = static_cast<int>(threadIdx.x); i < BLOCK_M * kRowVec; i += kNumThreads) {
+        const int r = i / kRowVec, c = i % kRowVec * 8;
+        if (begin + r < end and first_col + c < p.n) {
+            const int slot = (c / 2) ^ ((r & 7) * 4);
+            const uint4 value = *reinterpret_cast<const uint4*>(&out_stage[r][slot]);
+            *reinterpret_cast<uint4*>(p.out + int64_t(begin + r) * p.n + first_col + c) = value;
+        }
+    }
+#endif
+}
 
 template <int kNumRowGroups, int kNumWarps, int BLOCK_K>
 CUTLASS_DEVICE void

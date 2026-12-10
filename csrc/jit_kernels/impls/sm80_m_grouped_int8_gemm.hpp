@@ -23,7 +23,7 @@ public:
         const int block_n = config.block_n();
         const int m_tiles = compact ? active + (desc.m - active) / block_m :
                             masked ? ceil_div(desc.m, block_m) : desc.m;
-        const auto launch_options = deep_jit::cuda::LaunchOptions {
+        auto launch_options = deep_jit::cuda::LaunchOptions {
             .grid_dim = dim3(m_tiles, ceil_div(desc.n, block_n), masked ? desc.num_groups : 1),
             .block_dim = dim3(config.num_threads(), 1, 1),
         };
@@ -34,6 +34,13 @@ public:
             DG_HOST_ASSERT(!routed);
             kernel = compile("sm80_m_grouped_int8_short_k_gemm",
                              std::format("sm80_m_grouped_int8_short_k_gemm_impl<{}, {}>", block_m, block_n));
+        } else if (config.kind == SM80Int8KernelKind::Prefill) {
+            DG_HOST_ASSERT(!routed);
+            const int smem_bytes = config.stages * (block_m + block_n) * config.block_k;
+            launch_options.num_smem_bytes = smem_bytes;
+            kernel = compile("sm80_m_grouped_int8_prefill_gemm",
+                             std::format("sm80_m_grouped_int8_prefill_gemm_impl<{}, {}, {}, {}>",
+                                         block_m, block_n, config.block_k, config.stages));
         } else if (config.kind == SM80Int8KernelKind::ShortKNarrow) {
             kernel = compile("sm80_m_grouped_int8_short_k_narrow_gemm",
                              std::format("sm80_m_grouped_int8_short_k_narrow_gemm_impl<{}, {}, {}, {}, {}>",

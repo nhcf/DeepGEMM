@@ -19,6 +19,7 @@ enum class SM80Int8KernelKind : int {
     Grouped = 0,
     ShortK = 1,
     ShortKNarrow = 2,
+    Prefill = 3,
 };
 
 struct SM80Int8Config {
@@ -39,7 +40,7 @@ struct SM80Int8Config {
     }
 
     int num_threads() const {
-        return kind == SM80Int8KernelKind::ShortK ? 256 : warps * 32;
+        return (kind == SM80Int8KernelKind::ShortK || kind == SM80Int8KernelKind::Prefill) ? 256 : warps * 32;
     }
 
     bool is_valid_for(const GemmDesc& desc, const sm80::Layout layout,
@@ -92,6 +93,25 @@ struct SM80Int8Config {
                 return false;
             const int smem_bytes = stages * (row_groups * 8 + warps * 16) * 64;
             return smem_bytes <= 48 * 1024;
+        }
+
+        if (kind == SM80Int8KernelKind::Prefill) {
+            if (!compact || routed || inline_plan || !vector_aligned)
+                return false;
+            if ((block_k != 64 && block_k != 128) || (stages != 3 && stages != 4))
+                return false;
+            if (desc.k < block_k || desc.k % block_k != 0 || desc.n % 8 != 0)
+                return false;
+            if ((reinterpret_cast<uintptr_t>(problem.bs) & 7) != 0 ||
+                (reinterpret_cast<uintptr_t>(problem.out) & 15) != 0)
+                return false;
+            if (row_groups != 8 && row_groups != 16)
+                return false;
+            if (warps != 4 && warps != 8 && !(warps == 16 && row_groups == 8))
+                return false;
+            const int smem_bytes = stages * (row_groups * 8 + warps * 16) * block_k;
+            const int out_smem_bytes = (row_groups * 8) * (warps * 16) * 2;
+            return smem_bytes <= 160 * 1024 && smem_bytes >= out_smem_bytes;
         }
 
         return false;
