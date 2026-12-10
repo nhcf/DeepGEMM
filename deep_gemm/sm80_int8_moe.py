@@ -12,6 +12,8 @@ _MAX_SMALL_BATCH_TOKENS = 128
 _DECODE_ROUTE_TILE_M = 16
 _PREFILL_ALIGN = 32
 _PREFILL_REDUCE_BLOCK = 1024
+_GATHER_A_MIN_ROWS = 4096
+
 
 @triton.jit
 def _measure_expert_ranges(
@@ -48,10 +50,13 @@ def _write_compact_inverse(
     Start,
     Counts,
     Inverse,
+    GatherTokens,
     Rows: tl.constexpr,
     BlockRows: tl.constexpr,
     NumExperts: tl.constexpr,
     ExpertVector: tl.constexpr,
+    HasGather: tl.constexpr,
+    TopK: tl.constexpr,
 ):
     tile = tl.program_id(0)
     if tile * BlockRows >= tl.load(Padded):
@@ -68,9 +73,13 @@ def _write_compact_inverse(
     compact_start = tl.sum(count) + (tile - start) * BlockRows
     compact_idx = compact_start + local
     tl.store(Inverse + route, compact_idx, route < Rows)
+    if HasGather:
+        tl.store(GatherTokens + compact_idx, route // TopK, route < Rows)
 
 
-def compact_expert_routes(ids, num_experts, align, *, align_fn=None):
+def compact_expert_routes(
+    ids, num_experts, align, *, align_fn=None, return_gather=False, top_k=6
+):
     """Drop block-alignment padding while preserving expert-bucket order."""
     if align_fn is None:
         raise ValueError("align_fn is required for compact_expert_routes")
@@ -79,6 +88,11 @@ def compact_expert_routes(ids, num_experts, align, *, align_fn=None):
     starts = torch.empty((num_experts,), device=ids.device, dtype=torch.int32)
     counts = torch.empty_like(starts)
     inverse = torch.empty_like(ids, dtype=torch.int32)
+    gather_tokens = (
+        torch.empty((rows,), device=ids.device, dtype=torch.int32)
+        if return_gather
+        else inverse
+    )
     tiles = experts.numel()
     _measure_expert_ranges[(num_experts,)](
         routes,
@@ -99,12 +113,17 @@ def compact_expert_routes(ids, num_experts, align, *, align_fn=None):
         starts,
         counts,
         inverse,
+        gather_tokens,
         rows,
         align,
         num_experts,
         triton.next_power_of_2(num_experts),
+        return_gather,
+        top_k,
         num_warps=4,
     )
+    if return_gather:
+        return inverse, counts, gather_tokens
     return inverse, counts
 
 
@@ -172,6 +191,44 @@ def sm80_w8a8_moe_forward(
     gemm = _C.m_grouped_gemm_int8_int8_bf16_nt_nopad
     width = w2.shape[2]
     if use_prefill_route:
+        use_gather = rows > _GATHER_A_MIN_ROWS and (x.shape[1] % 128 == 0)
+        if use_gather:
+            inverse, counts, gather_tokens = compact_expert_routes(
+                ids,
+                num_experts,
+                _PREFILL_ALIGN,
+                align_fn=align_fn,
+                return_gather=True,
+                top_k=ids.shape[1] if ids.dim() > 1 else 6,
+            )
+            xq = x.new_empty(x.shape, dtype=torch.int8)
+            scale = weights.new_empty(x.shape[0])
+            _C.per_token_quant_int8(x, xq, scale)
+            gate_up = x.new_empty((rows, w13.shape[1]))
+            gemm(
+                (xq, scale),
+                (w13, w13_scale),
+                gate_up,
+                None,
+                counts,
+                gather_indices=gather_tokens,
+            )
+            activation = (
+                xq.view(-1)[: rows * width].view(rows, width)
+                if xq.numel() >= rows * width
+                else x.new_empty((rows, width), dtype=torch.int8)
+            )
+            act_scale = weights.new_empty(rows)
+            _C.silu_and_mul_quant_int8(gate_up, activation, act_scale)
+            down = x.new_empty((rows, w2.shape[1]))
+            gemm((activation, act_scale), (w2, w2_scale), down, None, counts)
+            return reduce_expert_output(
+                down,
+                inverse,
+                weights,
+                x.new_empty(x.shape),
+                block=_PREFILL_REDUCE_BLOCK,
+            )
         inverse, counts = compact_expert_routes(
             ids, num_experts, _PREFILL_ALIGN, align_fn=align_fn
         )
