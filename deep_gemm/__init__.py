@@ -142,4 +142,7 @@ _C.init(os.path.dirname(os.path.abspath(__file__)))
 # Release handles and workspaces while Python, PyTorch and CUDA are still available.
 atexit.register(shutdown)
 
+from .sm80_int8_lut import load_sm80_int8_lut, auto_load_sm80_int8_lut
+auto_load_sm80_int8_lut()
+
 __version__ = '2.9.4'
