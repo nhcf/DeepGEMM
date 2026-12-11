@@ -1,3 +1,4 @@
+// Pybind11 C++ APIs for SM80 per-token INT8 quantization and fused SiLU*Up+Quant kernels.
 #pragma once
 
 #include <ATen/cuda/CUDAContext.h>
@@ -25,6 +26,7 @@ static void check_int8_quant_buffers(const torch::Tensor& input, const torch::Te
     DG_HOST_ASSERT(prop->major == 8 && prop->minor == 0);
 }
 
+// Quantize BF16 `[rows, cols]` to INT8 `[output_rows, cols]` + FP32 scales, optionally scattering via `scatter_indices`.
 static void per_token_quant_int8(const torch::Tensor& input, const torch::Tensor& output,
                                  const torch::Tensor& scales,
                                  const std::optional<torch::Tensor>& scatter_indices) {
@@ -50,6 +52,7 @@ static void per_token_quant_int8(const torch::Tensor& input, const torch::Tensor
                                      scatter, int(rows), int(columns), int(output.size(0)), top_k);
 }
 
+// Compute `silu(gate) * up` on `[rows, 2 * columns]` BF16 input and quantize directly to INT8 `[rows, columns]`.
 static void silu_and_mul_quant_int8(const torch::Tensor& input, const torch::Tensor& output,
                                     const torch::Tensor& scales,
                                     const std::optional<torch::Tensor>& valid_rows) {

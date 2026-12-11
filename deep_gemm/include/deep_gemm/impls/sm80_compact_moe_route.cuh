@@ -1,3 +1,5 @@
+// Single-CTA route compactor converting block-padded aligned MoE routes (`source_tile`)
+// into tightly packed, zero-padding compact expert offsets (`inverse`, `route_slots`, `counts`).
 #pragma once
 
 #include <cub/block/block_scan.cuh>
@@ -8,6 +10,17 @@
 
 namespace deep_gemm::sm80 {
 
+// Convert padded expert-bucketed routes (`sorted_routes`, padded to `source_tile` boundaries)
+// into a tightly packed, zero-padding compact schedule in a single 256-thread CTA.
+//
+// Algorithm:
+//   1. Per source tile (`lane < padded / source_tile`), binary-search `sorted_routes`
+//      in O(log source_tile) to extract exact `live` token count (valid slots < `rows`).
+//   2. `Scan::ExclusiveSum(live, begin)` assigns contiguous compact row offset `row_begin[lane]`.
+//   3. Accumulate `expert_count[expert]` via SMEM atomicAdd and record `expert_begin[expert]`
+//      on the first tile belonging to each expert (`lane == 0 || tile_experts[lane - 1] != expert`).
+//   4. Optionally emit fused plan entries (`ceil_div(count, target_tile)`) and scatter compact
+//      mappings `inverse[orig_route] <-> route_slots[compact_pos]` across all `padded` slots.
 template <bool kWithPlan>
 CUTLASS_GLOBAL __launch_bounds__(256, 1) void
 sm80_compact_moe_route_impl(const int* sorted_routes, const int* tile_experts, const int* padded_rows,
@@ -30,7 +43,10 @@ sm80_compact_moe_route_impl(const int* sorted_routes, const int* tile_experts, c
     int live = 0;
     if (lane < tiles) {
         expert = tile_experts[lane];
-        // NOTES: The align kernel stores valid route slots before padding.
+        // Padded align kernels always pack valid route IDs (`0 <= route < rows`) contiguously at
+        // the front of each `source_tile`-sized block, followed by sentinel padding (`>= rows` or -1).
+        // Casting to `unsigned(route) < unsigned(rows)` treats negative sentinels as > rows in one compare,
+        // letting binary search find the exact live boundary in 5 steps (for `source_tile == 32`).
         int lo = 0, hi = source_tile;
         while (lo < hi) {
             const int mid = (lo + hi) / 2;

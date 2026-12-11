@@ -1,3 +1,4 @@
+// DeepJIT runtime compiler and launcher for SM80 INT8 quantization and SiLU*Up+Quant kernels.
 #pragma once
 
 #include <format>
@@ -20,6 +21,7 @@ static void __instantiate_kernel() {{
 )", specialization), {.arch = "80"});
     }
 
+    // Launch 1 CTA (256 threads) per input row; `scatter != nullptr` enables top-k route scatter.
     static void per_token(const void* input, void* output, float* scale, const int* scatter,
                           int rows, int columns, int output_rows, int top_k) {
         constexpr int Threads = 256;
@@ -31,6 +33,7 @@ static void __instantiate_kernel() {{
                     input, output, scale, scatter, columns, output_rows, top_k);
     }
 
+    // Launch 1 warp per row (1 warp/CTA for small decode batches, 4 warps/CTA otherwise).
     static void silu_and_mul(const void* input, void* output, float* scale,
                              const int* valid_rows, int rows, int columns) {
         const int warps = rows < 128 ? 1 : 4;

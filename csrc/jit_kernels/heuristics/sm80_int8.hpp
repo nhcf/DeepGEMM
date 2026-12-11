@@ -1,3 +1,5 @@
+// Shape-bucketed O(1) LUT registry, validation rules, and heuristic fallback
+// for dispatching SM80 W8A8-INT8 grouped GEMM microkernels.
 #pragma once
 
 #include <algorithm>
@@ -15,22 +17,24 @@
 
 namespace deep_gemm {
 
+// Kernel specialization families dispatched by `SM80MGroupedInt8GemmRuntime`.
 enum class SM80Int8KernelKind : int {
-    Grouped = 0,
-    ShortK = 1,
-    ShortKNarrow = 2,
-    Prefill = 3,
+    Grouped = 0,       // General 3-stage or un-staged kernel (all 4 layouts, optional InlinePlan/routed)
+    ShortK = 1,        // 64x128 8-warp short-K kernel with swizzled BF16 epilogue (K <= 192)
+    ShortKNarrow = 2,  // Single-barrier narrow decode down-proj kernel (BlockM in {8, 16})
+    Prefill = 3,       // 8-warp dynamic-SMEM prefill kernel (2D L2 swizzle + GatherA)
 };
 
+// Runtime kernel configuration selected via LUT lookup, explicit override, or heuristics.
 struct SM80Int8Config {
     SM80Int8KernelKind kind = SM80Int8KernelKind::Grouped;
-    int row_groups = 1;
-    int warps = 4;
-    int block_k = 0;
-    int stages = 0;
-    bool aligned = false;
-    bool inline_plan = false;
-    bool swizzle = true;
+    int row_groups = 1;       // BlockM = row_groups * 8 (for Grouped/ShortKNarrow/Prefill)
+    int warps = 4;            // BlockN = warps * 16 (for Grouped/ShortKNarrow/Prefill)
+    int block_k = 0;          // 0 = direct global loads; 64/128 = SMEM staged cp.async pipeline
+    int stages = 0;           // Explicit SMEM pipeline stages (used by ShortKNarrow/ShortK/Prefill)
+    bool aligned = false;     // True if pointers & K satisfy 4-byte/32-element alignment
+    bool inline_plan = false; // Fuse compact tile plan inside GEMM CTA via SMEM BlockScan
+    bool swizzle = true;      // Enable 2D L2 CTA swizzle (Prefill kernel)
 
     int block_m() const {
         return kind == SM80Int8KernelKind::ShortK ? 64 : row_groups * 8;
@@ -44,6 +48,7 @@ struct SM80Int8Config {
         return (kind == SM80Int8KernelKind::ShortK || kind == SM80Int8KernelKind::Prefill) ? 256 : warps * 32;
     }
 
+    // Verify hardware constraints (alignment, shared memory budget, InlinePlan/GatherA/routed invariants).
     bool is_valid_for(const GemmDesc& desc, const sm80::Layout layout,
                       const sm80::Problem& problem) const {
         const auto ab = reinterpret_cast<uintptr_t>(problem.a) | reinterpret_cast<uintptr_t>(problem.b);
@@ -122,6 +127,7 @@ struct SM80Int8Config {
     }
 };
 
+// Shape bucket key `(layout, E, N, K)` for O(1) runtime LUT lookup.
 struct SM80Int8LutKey {
     int layout;
     int num_groups;
@@ -143,6 +149,7 @@ struct SM80Int8LutKeyHash {
     }
 };
 
+// Bucket entry sorted in ascending order of `m_max` (`<= 0` represents +inf fallback).
 struct SM80Int8LutEntry {
     int m_max;  // <= 0 means unbounded
     SM80Int8Config config;
@@ -165,6 +172,7 @@ inline void clear_sm80_int8_lut() {
     detail::sm80_lut_map().clear();
 }
 
+// Upsert a bucket entry `(layout, num_groups, n, k, m_max)` and maintain ascending `m_max` order.
 inline void set_sm80_int8_lut_entry(const int layout, const int num_groups, const int n, const int k,
                                     const int m_max, const SM80Int8Config& cfg) {
     std::lock_guard<std::mutex> lock(detail::sm80_lut_mutex());
@@ -197,6 +205,7 @@ inline std::vector<std::pair<SM80Int8LutKey, std::vector<SM80Int8LutEntry>>> get
     return out;
 }
 
+// Deterministic fallback heuristic when a shape misses the JSON LUT or fails LUT validation.
 static SM80Int8Config get_sm80_int8_heuristic_config(const GemmDesc& desc, const sm80::Layout layout,
                                                      const sm80::Problem& problem) {
     const auto ab = reinterpret_cast<uintptr_t>(problem.a) | reinterpret_cast<uintptr_t>(problem.b);
@@ -229,6 +238,7 @@ static SM80Int8Config get_sm80_int8_heuristic_config(const GemmDesc& desc, const
     return {SM80Int8KernelKind::Grouped, row_groups, warps, block_k, 0, aligned, inline_plan};
 }
 
+// Config resolution order: explicit Python `configs` override -> LUT `(layout, E, N, K, m_max)` -> heuristic.
 static SM80Int8Config get_sm80_int8_config(const GemmDesc& desc, const sm80::Layout layout,
                                            const sm80::Problem& problem,
                                            const std::optional<SM80Int8Config>& override_cfg = std::nullopt) {

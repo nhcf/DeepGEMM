@@ -142,6 +142,7 @@ _C.init(os.path.dirname(os.path.abspath(__file__)))
 # Release handles and workspaces while Python, PyTorch and CUDA are still available.
 atexit.register(shutdown)
 
+# Auto-populate C++ SM80 INT8 LUT from per-device JSON configs on SM80 GPUs
 from .sm80_int8_lut import load_sm80_int8_lut, auto_load_sm80_int8_lut
 auto_load_sm80_int8_lut()
 

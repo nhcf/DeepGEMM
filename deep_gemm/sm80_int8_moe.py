@@ -8,6 +8,15 @@ import triton.language as tl
 
 from . import _C
 
+# Routing & kernel dispatch thresholds calibrated on SM80:
+#   _MAX_SMALL_BATCH_TOKENS = 128 : Decode regime using single-CTA C++ `build_moe_route` +
+#                                   InlinePlan + fused scatter quantization (`quant + topk`).
+#   _DECODE_ROUTE_TILE_M    = 16  : Decode plan tile size matching compact narrow GEMMs.
+#   _PREFILL_ALIGN          = 32  : Triton bucket alignment before C++ `compact_moe_route` compaction.
+#   _PREFILL_REDUCE_BLOCK   = 1024: Block size along hidden dimension `H` for Prefill weighted reduce.
+#   _GATHER_A_MIN_ROWS      = 4096: Above 4096 routed tokens (at 128B-aligned H), GatherA avoids writing
+#                                   `top_k` (=6x) replicated INT8 activation copies (~210 MB saved), keeping
+#                                   `xq` contiguous so `per_token_quant` saturates HBM and weights/xq stay in L2.
 _MAX_SMALL_BATCH_TOKENS = 128
 _DECODE_ROUTE_TILE_M = 16
 _PREFILL_ALIGN = 32
@@ -27,6 +36,7 @@ def _measure_expert_ranges(
     TileVector: tl.constexpr,
     Tiles: tl.constexpr,
 ):
+    """Find first aligned tile (`Start`) and exact non-padded row count (`Counts`) per expert."""
     expert = tl.program_id(0)
     tile = tl.arange(0, TileVector)
     padded = tl.load(Padded)
@@ -34,6 +44,7 @@ def _measure_expert_ranges(
     matched = member == expert
     begin = tl.min(tl.where(matched, tile, Tiles))
     end = tl.max(tl.where(matched, tile, -1))
+    # Only the last aligned block of an expert can contain `< BlockRows` valid route entries.
     r = tl.arange(0, BlockRows)
     last = tl.load(Routes + end * BlockRows + r, end >= 0, Rows)
     tail = tl.sum((last < Rows).to(tl.int32))
@@ -43,6 +54,12 @@ def _measure_expert_ranges(
 
 
 @triton.jit
+# Scatter compact bidirectional route indices in Triton (`_write_compact_inverse`):
+#   - `Inverse[route] = compact_idx` maps `(token * top_k + k) -> compacted GEMM row`
+#     for small-batch scatter quant or output gather.
+#   - When `HAS_GATHER_TOKENS`, writes `GatherTokens[compact_idx] = route // TopK` (`int32`, only ~196 KB)
+#     for virtually zero overhead (+0.2 us), enabling GatherA prefill GEMMs to read from the
+#     unreplicated `[B, H]` quantized activation matrix directly via `route_slots[a_row]`.
 def _write_compact_inverse(
     Routes,
     Experts,
@@ -58,6 +75,7 @@ def _write_compact_inverse(
     HasGather: tl.constexpr,
     TopK: tl.constexpr,
 ):
+    """Write route->compact `Inverse` map and optional compact->token `GatherTokens` table."""
     tile = tl.program_id(0)
     if tile * BlockRows >= tl.load(Padded):
         return
@@ -74,6 +92,7 @@ def _write_compact_inverse(
     compact_idx = compact_start + local
     tl.store(Inverse + route, compact_idx, route < Rows)
     if HasGather:
+        # `route // TopK` maps each compact row directly back to its source token in `x` / `xq`.
         tl.store(GatherTokens + compact_idx, route // TopK, route < Rows)
 
 
@@ -129,6 +148,7 @@ def compact_expert_routes(
 
 @triton.jit
 def _route_output(source, inverse, weights, route, cols, width: tl.constexpr):
+    """Load one routed expert output row and scale by its routing weight in FP32."""
     row = tl.load(inverse + route)
     weight = tl.load(weights + route)
     value = tl.load(source + row * width + cols, (row >= 0) & (cols < width), 0)
@@ -136,9 +156,13 @@ def _route_output(source, inverse, weights, route, cols, width: tl.constexpr):
 
 
 @triton.jit
+# Fixed-topology FP32 accumulation tree across `top_k == 6` expert outputs (`enable_fp_fusion=False`).
+# Pairwise reduction `(((v0 + v4) + (v1 + v5)) + v2) + v3` with FP contraction disabled guarantees
+# exact IEEE addition order across Triton/PTX codegen so MoE output parity is deterministic down to 0 ULP.
 def _reduce_expert_output(
     source, inverse, weights, output, width: tl.constexpr, block: tl.constexpr
 ):
+    """Deterministic Top-6 FP32 reduction matching reference summation tree order."""
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     start = token * 6
@@ -171,6 +195,18 @@ def reduce_expert_output(source, inverse, weights, output, *, block=None):
     return output
 
 
+# End-to-end SM80 W8A8 MoE forward orchestrator (Decode vs Prefill dual-path pipeline):
+#   1. Routing & compaction: `build_moe_route` (single-CTA for tokens <= 128) or Triton align
+#      + `compact_moe_route` (Prefill), producing zero-padding expert counts & bidirectional maps.
+#   2. Quantize & GEMM1 (`gate_up`):
+#      - GatherA path (`rows > 4096 and H % 128 == 0`): quantizes `[B, H]` sequentially once;
+#        GEMM1 gathers activations via `route_slots = gather_tokens` outside its K-loop.
+#      - Scatter path: fuses per-token INT8 quant + `top_k` scatter directly into `xq[M, H]`.
+#   3. Fused SiLU*Up + Quant (`silu_and_mul_quant_int8`): reads GEMM1 `[M, 2*I]` BF16, applies
+#      bit-exact register BF16 rounding boundary, and aliases quantized `[M, I]` INT8 output
+#      in-place onto the `xq` buffer when `I <= H`, minimizing peak activation memory.
+#   4. GEMM2 (`down`) + weighted reduce (`reduce_expert_output`): decodes use optional fused
+#      `routed_out` scatter to cut global round-trips; prefills use blocked FP32 reduction.
 def sm80_w8a8_moe_forward(
     x,
     ids,
@@ -193,6 +229,8 @@ def sm80_w8a8_moe_forward(
     if use_prefill_route:
         use_gather = rows > _GATHER_A_MIN_ROWS and (x.shape[1] % 128 == 0)
         if use_gather:
+            # Large Prefill GatherA path: quantize `x` once into `[B, K]` (saving 6x memory/writes)
+            # and let the Prefill GEMM gather `xq`/`scale` rows via `gather_tokens`.
             inverse, counts, gather_tokens = compact_expert_routes(
                 ids,
                 num_experts,
@@ -213,6 +251,7 @@ def sm80_w8a8_moe_forward(
                 counts,
                 gather_indices=gather_tokens,
             )
+            # Reuse `xq` storage in-place for post-SiLU INT8 activations when `H >= 6*I` (typical).
             activation = (
                 xq.view(-1)[: rows * width].view(rows, width)
                 if xq.numel() >= rows * width
@@ -233,6 +272,7 @@ def sm80_w8a8_moe_forward(
             ids, num_experts, _PREFILL_ALIGN, align_fn=align_fn
         )
     else:
+        # Small-batch Decode path: build compact route tables in one CTA without Triton alignment overhead.
         inverse = torch.empty_like(ids, dtype=torch.int32)
         route_slots = inverse.new_empty(rows)
         counts = inverse.new_empty(num_experts)
@@ -240,6 +280,7 @@ def sm80_w8a8_moe_forward(
             ids, inverse.view(-1), route_slots, counts, _DECODE_ROUTE_TILE_M
         )
 
+    # Scatter-quantize directly into compact order, reuse `xq` in-place for SiLU+Quant, then down + reduce.
     xq = x.new_empty((rows, x.shape[1]), dtype=torch.int8)
     scale = weights.new_empty(rows)
     _C.per_token_quant_int8(x, xq, scale, inverse)

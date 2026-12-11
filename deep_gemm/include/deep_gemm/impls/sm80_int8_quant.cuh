@@ -1,3 +1,5 @@
+// SM80 per-token symmetric INT8 activation quantization and fused SiLU*Up + Quant kernels.
+// Preserves bit-exact BF16 rounding boundaries between MoE gate_up and down projections.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -24,6 +26,14 @@ CUTLASS_DEVICE float quant_amax(const float maximum) {
     return fmaxf(maximum, 1e-10f);
 }
 
+// Symmetric INT8 quantization with IEEE round-half-away-from-zero (`rz` after +/- 0.5 bias).
+// Why `__fadd_rz` + `__float2int_rz` instead of `__float2int_rn` or `__fadd_rn`:
+//   - `__float2int_rn` rounds half-integers toward EVEN (0.5 -> 0), diverging from standard
+//     per-token quantization (`round(x / scale)`).
+//   - Using `__fadd_rn(scaled, +-0.5f)` would round e.g. `0.49999997f + 0.5f` up to `1.0f`
+//     and inflate ties by 1 ULP; round-toward-zero (`__fadd_rz`) keeps values strictly < 0.5
+//     below 1.0 before `__float2int_rz` truncation, while exact `.5` hits `1.0` cleanly.
+//   - Assumes caller passes `inverse_scale = 127.0f / amax` so `|scaled| <= 127.0f` (fits int8).
 CUTLASS_DEVICE int quant_value(const float value, const float inverse_scale) {
     const float scaled = __fmul_rn(value, inverse_scale);
     // NOTES: RZ on the half-unit addition preserves values just below a tie.
@@ -31,6 +41,17 @@ CUTLASS_DEVICE int quant_value(const float value, const float inverse_scale) {
     return __float2int_rz(__fadd_rz(scaled, half));
 }
 
+// Dynamic symmetric per-token BF16 -> INT8 quantization (1 CTA = 256 threads per token row).
+//
+// Key techniques:
+//   1. Vectorized 16B `uint4` loads (8 BF16 elements/vector) cached directly in `packed[]` regs.
+//   2. Bitwise BF16 absmax: IEEE/BF16 magnitude bits (bits 14..0, mask `0x7fffu`) are strictly
+//      monotonic for non-negative numbers. Integer `__reduce_max_sync` computes exact warp max
+//      on raw uint16 halves without casting every element to FP32 first, then shifts `<< 16`
+//      to reconstruct the single winning FP32 `amax` (zero-padded low 16 bits match BF16).
+//   3. Optional fused MoE scatter (`kWithScatter == true`): quantizes each row once in registers
+//      and writes identical int8 vectors + `row_scale` directly to all `top_k` `scatter[row, :]`
+//      expert slots, avoiding intermediate HBM traffic.
 template <bool kWithScatter, int kNumVectorsPerThread>
 CUTLASS_GLOBAL __launch_bounds__(256, 1) void
 sm80_per_token_quant_int8_impl(const uint4* __restrict__ input, uint2* __restrict__ output,
@@ -43,6 +64,8 @@ sm80_per_token_quant_int8_impl(const uint4* __restrict__ input, uint2* __restric
     const int vectors = columns / kQuantVectorSize;
     const auto* input_row = input + int64_t(row) * vectors;
     uint4 packed[kNumVectorsPerThread];
+    // Exploit IEEE/BF16 monotonic bit order on non-negative values: masking sign bit (0x7fff)
+    // allows integer `__reduce_max_sync` directly on raw 16-bit BF16 representations.
     unsigned int maximum = 0;
     #pragma unroll
     for (int i = 0; i < kNumVectorsPerThread; ++ i) {
@@ -105,6 +128,9 @@ sm80_per_token_quant_int8_impl(const uint4* __restrict__ input, uint2* __restric
 #endif
 }
 
+// Fused `SiLU(gate) * up` + dynamic per-token INT8 quantization (`1 warp` per token row).
+// Eliminates writing and re-reading the intermediate `[rows, I]` BF16 activation tensor in HBM.
+// Supported up to K <= 256 vectors/row (`32 lanes * 8 elems/lane = 256` cols/warp pass).
 template <int kNumWarps, bool kWithValidRows>
 CUTLASS_GLOBAL __launch_bounds__(kNumWarps * 32, 1) void
 sm80_silu_and_mul_quant_int8_impl(const uint4* __restrict__ input, uint2* __restrict__ output,
@@ -128,7 +154,12 @@ sm80_silu_and_mul_quant_int8_impl(const uint4* __restrict__ input, uint2* __rest
             const float g = load_bf16(gates[i / 2], i % 2);
             const float u = load_bf16(ups[i / 2], i % 2);
             const float silu = __fdividef(g, 1.0f + __expf(-g));
-            // NOTES: Match the BF16 boundary in separate SiLU-and-mul followed by quantization.
+            // Bit-exact numerical equivalence invariant (`max_abs == 0.0` vs two-stage kernel):
+            //   Unfused execution stores `BF16(silu(g) * u)` to HBM before quantization reads it back,
+            //   truncating 23 mantissa bits down to 7 bits. If the fused kernel quantized `silu * u`
+            //   directly in FP32, edge values near `.5 * scale` ties could round to +-1 different INT8
+            //   integers. Performing explicit FP32 -> BF16 -> FP32 round-trip in registers guarantees
+            //   0-ULP parity with unfused BF16 storage at near-zero ALU cost.
             activated[i] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu, u)));
             maximum = fmaxf(maximum, fabsf(activated[i]));
         }

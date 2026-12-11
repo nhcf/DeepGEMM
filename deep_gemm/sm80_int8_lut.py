@@ -11,6 +11,7 @@ import torch
 
 from ._C import clear_sm80_int8_lut, set_sm80_int8_lut_entry
 
+# Map layout strings in JSON configs to `deep_gemm::sm80::Layout` enum integers.
 _LAYOUT_MAP = {
     "compact": 0,
     "labeled": 1,
@@ -20,10 +21,12 @@ _LAYOUT_MAP = {
 
 
 def sanitize_device_name(name: str) -> str:
+    """Normalize CUDA device name into a filesystem-safe config directory name."""
     return name.strip().replace(" ", "_").replace("/", "_")
 
 
 def default_lut_dir(device_index: int = 0) -> Path:
+    """Return the bundled SM80 JSON LUT directory matching `device_index`."""
     dev_name = sanitize_device_name(torch.cuda.get_device_name(device_index))
     return Path(__file__).resolve().parent / "configs" / "sm80_int8" / dev_name
 
@@ -38,6 +41,7 @@ def _parse_layout(layout) -> int:
 
 
 def load_sm80_int8_lut_file(file_path: str | Path) -> int:
+    """Parse one JSON LUT spec (single dict or list) and register entries into C++."""
     data = json.loads(Path(file_path).read_text())
     specs = data if isinstance(data, list) else [data]
     count = 0
@@ -92,6 +96,7 @@ def load_sm80_int8_lut(path: Optional[str | Path] = None, *, clear: bool = True)
 
 
 def auto_load_sm80_int8_lut() -> int:
+    """Auto-load bundled SM80 JSON LUTs at import time when running on SM80."""
     if not torch.cuda.is_available():
         return 0
     if torch.cuda.get_device_capability() != (8, 0):

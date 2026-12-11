@@ -1,3 +1,4 @@
+// DeepJIT runtime compiler and launcher for SM80 W8A8-INT8 grouped GEMMs.
 #pragma once
 
 #include <algorithm>
@@ -12,6 +13,8 @@ namespace deep_gemm {
 
 class SM80MGroupedInt8GemmRuntime final {
 public:
+    // Select kernel config, instantiate and cache PTX/cubin for `arch = "80"`, optionally run
+    // the 1-CTA `build_plan` kernel when InlinePlan is disabled, and launch the selected GEMM kernel.
     static void compile_and_launch(const GemmDesc& desc, const sm80::Layout layout,
                                    sm80::Problem problem, const torch::Device& device,
                                    const std::optional<SM80Int8Config>& override_cfg = std::nullopt) {
@@ -21,6 +24,7 @@ public:
         const int active = std::min(desc.m, desc.num_groups);
         const int block_m = config.block_m();
         const int block_n = config.block_n();
+        // Upper bound on compact M-tiles when each active expert owns at least one partial tile.
         const int m_tiles = compact ? active + (desc.m - active) / block_m :
                             masked ? ceil_div(desc.m, block_m) : desc.m;
         const auto options = deep_jit::cuda::LaunchOptions {
@@ -40,6 +44,7 @@ public:
             const bool gather_a = problem.route_slots != nullptr;
             const bool short_k_path = desc.k <= config.stages * config.block_k;
             const int smem_bytes = config.stages * (block_m + block_n) * config.block_k;
+            // Prefill kernel opts into dynamic shared memory (>48 KiB) via `num_smem_bytes`.
             launch_options.num_smem_bytes = smem_bytes;
             if (config.swizzle)
                 launch_options.grid_dim = dim3(m_tiles * ceil_div(desc.n, block_n), 1, 1);

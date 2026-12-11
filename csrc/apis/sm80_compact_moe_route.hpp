@@ -1,3 +1,5 @@
+// Pybind11 C++ APIs for SM80 MoE route construction (`build_moe_route` for small-batch decode,
+// `compact_moe_route` for stripping block-alignment padding).
 #pragma once
 
 #include <ATen/cuda/CUDAContext.h>
@@ -10,6 +12,7 @@
 
 namespace deep_gemm::moe_route {
 
+// Strip padding from aligned MoE route buckets (`source_tile`) and optionally emit a `target_tile` plan.
 static void compact_moe_route(const torch::Tensor& sorted_routes, const torch::Tensor& tile_experts,
                               const torch::Tensor& padded_rows, const torch::Tensor& inverse,
                               const torch::Tensor& route_slots, const torch::Tensor& counts,
@@ -47,6 +50,7 @@ static void __instantiate_kernel() {{
                 plan ? plan->data_ptr<int>() : nullptr, int(rows), int(experts), source_tile, target_tile);
 }
 
+// Build compact MoE routes (`inverse`, `route_slots`, `counts`) directly from `topk_ids` in 1 CTA (`rows <= 1024`).
 static void build_moe_route(const torch::Tensor& topk_ids, const torch::Tensor& inverse,
                              const torch::Tensor& route_slots, const torch::Tensor& counts,
                              const int tile_m, const std::optional<torch::Tensor>& plan) {

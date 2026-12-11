@@ -1,3 +1,5 @@
+// Pybind11 C++ APIs for SM80 INT8 grouped GEMMs (nopad/labeled, contiguous, masked, routed)
+// and runtime LUT management (`set_sm80_int8_lut_entry`, `clear_sm80_int8_lut`, `get_sm80_int8_lut_entries`).
 #pragma once
 
 #include <c10/cuda/CUDAGuard.h>
@@ -10,6 +12,7 @@ namespace deep_gemm::gemm {
 
 using Int8WithScale = std::pair<torch::Tensor, torch::Tensor>;
 
+// Parse a Python override or LUT config dictionary into `SM80Int8Config`.
 static SM80Int8Config parse_sm80_config_dict(const pybind11::dict& d) {
     SM80Int8Config cfg;
     if (d.contains("kind")) {
@@ -41,6 +44,7 @@ static std::optional<SM80Int8Config> parse_optional_sm80_config(const pybind11::
     return parse_sm80_config_dict(configs.cast<pybind11::dict>());
 }
 
+// Validate tensor shapes/dtypes/devices and dispatch SM80 INT8 grouped GEMM on SM80 GPUs.
 static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale& rhs,
                                  const torch::Tensor& out, const torch::Tensor& metadata,
                                  const sm80::Layout layout, const int expected_m,
@@ -58,6 +62,7 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
     const bool gather_a = gather_indices.has_value();
     DG_HOST_ASSERT(a.dim() == (masked ? 3 : 2) && b.dim() == 3);
     const auto experts = b.size(0), n = b.size(1), k = b.size(2);
+    // In GatherA mode, `a` is `[B_tokens, K]` while output rows `m` comes from `gather_indices`.
     const auto m = gather_a ? gather_indices->size(0) : a.size(-2);
     DG_HOST_ASSERT(experts > 0 && experts <= 4096 && n > 0 && n <= 65535 * 32 && k > 0 && k <= 131071);
     DG_HOST_ASSERT(m <= (INT32_MAX - 64) / (masked ? experts : 1));
@@ -135,6 +140,7 @@ static void run_sm80_grouped_int8(const Int8WithScale& lhs, const Int8WithScale&
     SM80MGroupedInt8GemmRuntime::compile_and_launch(desc, layout, problem, a.device(), override_cfg);
 }
 
+// Dispatch Compact layout when `m_rows` is given (with optional `gather_indices`), or Labeled otherwise.
 static void m_grouped_gemm_int8_int8_bf16_nt_nopad(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
@@ -168,6 +174,7 @@ static void m_grouped_gemm_int8_int8_bf16_nt_masked(
     run_sm80_grouped_int8(lhs, rhs, out, masked_m, sm80::Masked, expected_m, std::nullopt, configs);
 }
 
+// Fused compact GEMM + weighted scatter epilogue into `[routes, N]` FP32 `output`.
 static void m_grouped_gemm_int8_int8_bf16_nt_routed(
     const std::pair<torch::Tensor, torch::Tensor>& lhs,
     const std::pair<torch::Tensor, torch::Tensor>& rhs,
